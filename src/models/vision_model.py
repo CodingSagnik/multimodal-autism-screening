@@ -56,6 +56,8 @@ class TemporalAttentionPooling(nn.Module):
 
         # Softmax over temporal dimension
         weights = F.softmax(scores, dim=1)  # [B, T, 1]
+        if mask is not None:
+            weights = weights.masked_fill(~mask_expanded, 0.0)
 
         # Weighted sum: sum([B, T, D] * [B, T, 1], dim=1) -> [B, D]
         pooled = torch.sum(x * weights, dim=1)
@@ -127,6 +129,7 @@ class VisionLandmarkModel(nn.Module):
         embedding_dim: int = 128,
         dropout: float = 0.3,
         pooling_type: str = "attention",
+        project_embedding: bool = True,
     ):
         super().__init__()
         self.num_landmarks = num_landmarks
@@ -165,11 +168,14 @@ class VisionLandmarkModel(nn.Module):
             raise ValueError(f"Unknown pooling_type: '{pooling_type}'. Supported: 'attention', 'mean'.")
 
         # 4. Projection Layer (maps pooled representation to final embedding dimension)
-        self.projector = nn.Sequential(
-            nn.Linear(bilstm_out_dim, embedding_dim),
-            nn.LayerNorm(embedding_dim),
-            nn.ReLU(inplace=True),
-        )
+        if project_embedding:
+            self.projector = nn.Sequential(
+                nn.Linear(bilstm_out_dim, embedding_dim), nn.LayerNorm(embedding_dim), nn.ReLU(inplace=True)
+            )
+        else:
+            if embedding_dim != bilstm_out_dim:
+                raise ValueError("The unprojected embedding size must match the BiLSTM output.")
+            self.projector = nn.Identity()
 
         # 5. Standalone Binary Classification Head (predicts ASD behavioral risk)
         self.classifier = nn.Linear(embedding_dim, 1)

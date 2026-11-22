@@ -248,8 +248,8 @@ class ResultsCompiler:
                             rotation=-40, ha="center", va="center",
                             bbox=dict(boxstyle="square,pad=0.1", facecolor="white", edgecolor="none", alpha=0.85))
 
-        # 2. Random classifier baseline
-        ax.plot([0, 1], [0, 1], "--", color="#CBD5E0", lw=1.5)
+        # For random predictions, expected sensitivity plus specificity is one.
+        ax.plot([0, 1], [1, 0], "--", color="#CBD5E0", lw=1.5)
 
         # 3. Plot models with error bars and build clean legend proxy handles
         legend_handles = [
@@ -332,16 +332,16 @@ class ResultsCompiler:
             rows.append(row)
 
         # Compute Δ balanced accuracy relative to Unimodal Audio (best unimodal)
-        best_unimodal_ba = data.get("Unimodal Audio (Acoustic CNN)", {}).get("Bal. Acc", {}).get("mean", 0)
+        audio_baseline = data["Unimodal Audio (Acoustic CNN)"]["Bal. Acc"]["mean"]
         for row, (model, metrics_data) in zip(rows, data.items()):
             ba = metrics_data["Bal. Acc"]["mean"]
-            delta = ba - best_unimodal_ba
+            delta = ba - audio_baseline
             row["delta_ba"] = f"{delta:+.3f}" if delta != 0 else "—"
 
         # LaTeX output
         tex_content = r"""\begin{table}[t]
 \centering
-\caption{\textbf{Ablation Study: Modality Contribution Analysis.} Performance changes when adding/removing individual modalities. $\Delta$ BA shows difference from best unimodal baseline (Audio CNN).}
+\caption{Modality ablation. $\Delta$ BA is the difference in balanced accuracy from the audio-only CNN.}
 \label{tab:ablation}
 \small
 \begin{tabular}{lccc|c}

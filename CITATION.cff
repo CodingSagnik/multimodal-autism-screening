@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: Cite this repository version when using the reconstruction code. The associated article was submitted to IEEE Access.
+title: "Multimodal Early Autism Screening: Distinguishing Pandemic-Induced Environmental Delays via Evolutionary Late Fusion and Explainable Artificial Intelligence"
+type: software
+repository-code: "https://github.com/CodingSagnik/multimodal-autism-screening"
+authors:
+  - given-names: Sagnik
+    family-names: Ray
+  - given-names: Ishita
+    family-names: Manna
+  - given-names: Indrani
+    family-names: Hazra
+  - given-names: Snehal
+    family-names: Tripathy
+  - given-names: A.
+    family-names: Rajya Lakshmi
+  - given-names: Beebi
+    family-names: Naseeba

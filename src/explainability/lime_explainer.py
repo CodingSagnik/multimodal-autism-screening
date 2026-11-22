@@ -39,12 +39,15 @@ class MultimodalLIMEExplainer:
         n_background_samples: int = 50,
         random_seed: int = 42,
         device: str = "auto",
+        background_indices: Optional[Sequence[int]] = None,
+        class_names: Optional[Sequence[str]] = None,
     ):
         self.model = model
         self.dataset = dataset
         self.modality_weights = tuple(modality_weights) if modality_weights is not None else None
         self.n_background_samples = min(n_background_samples, len(dataset))
         self.random_seed = random_seed
+        self.class_names = list(class_names) if class_names is not None else ["Control", "ASD"]
 
         if device == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -68,14 +71,14 @@ class MultimodalLIMEExplainer:
         )
 
         # Background feature matrix for LIME distribution modeling
-        self.background_features, _ = self._extract_latent_features(
-            list(range(min(self.n_background_samples, len(dataset))))
-        )
+        if background_indices is None:
+            background_indices = list(range(self.n_background_samples))
+        self.background_features, _ = self._extract_latent_features(background_indices)
 
         self.explainer = lime.lime_tabular.LimeTabularExplainer(
             training_data=self.background_features,
             feature_names=self.feature_names,
-            class_names=["Control", "ASD"],
+            class_names=self.class_names,
             mode="classification",
             random_state=self.random_seed,
             discretize_continuous=True,
@@ -168,7 +171,7 @@ class MultimodalLIMEExplainer:
             "sample_idx": sample_idx,
             "sample_id": sample_id,
             "true_label": int(true_label),
-            "label_name": "ASD" if true_label == 1 else "Control",
+            "label_name": self.class_names[true_label],
             "prob_control": float(probs[0]),
             "prob_asd": float(probs[1]),
             "feature_weights": feature_weights,
@@ -210,11 +213,11 @@ class MultimodalLIMEExplainer:
         plt.axvline(0, color="black", linewidth=1.0)
         plt.title(
             f"LIME Explanation: {explanation['sample_id']} "
-            f"(True: {explanation['label_name']} | P(ASD)={explanation['prob_asd']:.3f})",
+            f"(Label: {explanation['label_name']} | P(positive)={explanation['prob_asd']:.3f})",
             fontsize=12,
             fontweight="bold",
         )
-        plt.xlabel("LIME Feature Weight (Red=Supports ASD, Blue=Supports Control)", fontsize=10)
+        plt.xlabel("LIME feature weight for the positive class", fontsize=10)
         plt.grid(axis="x", linestyle="--", alpha=0.6)
         plt.tight_layout()
         plt.savefig(save_path)
@@ -227,43 +230,28 @@ class MultimodalLIMEExplainer:
         Produces a side-by-side comparative diagnostic explanation between
         an ASD patient and a Control patient.
         """
-        save_path = Path(save_path)
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-
         exp_asd = self.explain_sample(asd_idx, num_features=10)
         exp_ctrl = self.explain_sample(control_idx, num_features=10)
+        self.plot_comparison((exp_asd, exp_ctrl), save_path)
 
+    @staticmethod
+    def plot_comparison(explanations, save_path: Union[str, Path]) -> None:
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6), dpi=150)
-
-        # Plot ASD
-        feats_asd = [f[0] for f in exp_asd["feature_weights"]][::-1]
-        w_asd = [f[1] for f in exp_asd["feature_weights"]][::-1]
-        c_asd = ["#d73027" if w > 0 else "#4575b4" for w in w_asd]
-        ax1.barh(feats_asd, w_asd, color=c_asd, edgecolor="black", linewidth=0.8)
-        ax1.axvline(0, color="black", linewidth=0.8)
-        ax1.set_title(
-            f"ASD Patient: {exp_asd['sample_id']}\nP(ASD) = {exp_asd['prob_asd']:.3f}",
-            fontweight="bold",
-            fontsize=11,
-        )
-        ax1.set_xlabel("Feature Weight", fontsize=10)
-        ax1.grid(axis="x", linestyle="--", alpha=0.5)
-
-        # Plot Control
-        feats_ctrl = [f[0] for f in exp_ctrl["feature_weights"]][::-1]
-        w_ctrl = [f[1] for f in exp_ctrl["feature_weights"]][::-1]
-        c_ctrl = ["#d73027" if w > 0 else "#4575b4" for w in w_ctrl]
-        ax2.barh(feats_ctrl, w_ctrl, color=c_ctrl, edgecolor="black", linewidth=0.8)
-        ax2.axvline(0, color="black", linewidth=0.8)
-        ax2.set_title(
-            f"Control Patient: {exp_ctrl['sample_id']}\nP(ASD) = {exp_ctrl['prob_asd']:.3f}",
-            fontweight="bold",
-            fontsize=11,
-        )
-        ax2.set_xlabel("Feature Weight", fontsize=10)
-        ax2.grid(axis="x", linestyle="--", alpha=0.5)
-
-        plt.suptitle("Multimodal LIME Contrastive Analysis: ASD vs. Control", fontsize=13, fontweight="bold")
-        plt.tight_layout()
-        plt.savefig(save_path)
-        plt.close()
+        for ax, explanation in zip((ax1, ax2), explanations):
+            features, weights = zip(*reversed(explanation["feature_weights"]))
+            colors = ["#d73027" if weight > 0 else "#4575b4" for weight in weights]
+            ax.barh(features, weights, color=colors, edgecolor="black", linewidth=0.8)
+            ax.axvline(0, color="black", linewidth=0.8)
+            ax.set_title(
+                f"{explanation['label_name']} | {explanation['sample_id']}\n"
+                f"P(positive) = {explanation['prob_asd']:.3f}",
+                fontweight="bold", fontsize=11,
+            )
+            ax.set_xlabel("Feature weight", fontsize=10)
+            ax.grid(axis="x", linestyle="--", alpha=0.5)
+        fig.suptitle("Multimodal LIME case comparison", fontsize=13, fontweight="bold")
+        fig.tight_layout()
+        fig.savefig(save_path)
+        plt.close(fig)

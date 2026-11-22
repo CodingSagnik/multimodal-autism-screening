@@ -39,6 +39,7 @@ class MultimodalSHAPExplainer:
         n_background_samples: int = 40,
         random_seed: int = 42,
         device: str = "auto",
+        background_indices: Optional[Sequence[int]] = None,
     ):
         self.model = model
         self.dataset = dataset
@@ -68,7 +69,10 @@ class MultimodalSHAPExplainer:
         )
 
         # Extract background samples
-        self.background_features = self._extract_background_features()
+        if background_indices is None:
+            self.background_features = self._extract_background_features()
+        else:
+            self.background_features, _ = self._extract_latent_features(background_indices)
         self.explainer = shap.KernelExplainer(
             self._predict_from_fused, self.background_features
         )

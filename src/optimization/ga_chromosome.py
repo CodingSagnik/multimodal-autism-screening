@@ -51,6 +51,7 @@ class GAChromosome:
     # Evaluated Fitness (Mean Validation Balanced Accuracy)
     fitness: Optional[float] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    width_genes: Optional[Tuple[float, float]] = None
 
     def get_modality_weights(self) -> Tuple[float, float, float]:
         """Returns tuple of scalar weights (w_v, w_a, w_t)."""
@@ -105,12 +106,14 @@ class GAChromosome:
             else 1
         )
         g8 = (idx2 + 0.5) / len(HIDDEN2_CHOICES)
+        if self.width_genes is not None:
+            g7, g8 = self.width_genes
 
         return np.array([g0, g1, g2, g3, g4, g5, g6, g7, g8], dtype=np.float64)
 
     @classmethod
     def from_gene_vector(
-        cls, genes: Union[Sequence[float], np.ndarray]
+        cls, genes: Union[Sequence[float], np.ndarray], continuous_widths: bool = False
     ) -> "GAChromosome":
         """
         Decodes a normalized real-valued vector in [0.0, 1.0]^9 back into a GAChromosome.
@@ -128,10 +131,10 @@ class GAChromosome:
         do1 = float(0.1 + g[5] * 0.5)
         do2 = float(0.05 + g[6] * 0.35)
 
-        idx1 = min(len(HIDDEN1_CHOICES) - 1, int(g[7] * len(HIDDEN1_CHOICES)))
+        idx1 = int(g[7] * 2 + 0.5) if continuous_widths else min(2, int(g[7] * len(HIDDEN1_CHOICES)))
         hidden1 = HIDDEN1_CHOICES[idx1]
 
-        idx2 = min(len(HIDDEN2_CHOICES) - 1, int(g[8] * len(HIDDEN2_CHOICES)))
+        idx2 = int(g[8] * 2 + 0.5) if continuous_widths else min(2, int(g[8] * len(HIDDEN2_CHOICES)))
         hidden2 = HIDDEN2_CHOICES[idx2]
 
         return cls(
@@ -144,6 +147,7 @@ class GAChromosome:
             dropout2=do2,
             fusion_hidden1=hidden1,
             fusion_hidden2=hidden2,
+            width_genes=(float(g[7]), float(g[8])) if continuous_widths else None,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -175,6 +179,7 @@ class GAChromosome:
             "fusion_hidden2": int(self.fusion_hidden2),
             "fitness": float(self.fitness) if self.fitness is not None else None,
             "metadata": _sanitize(self.metadata),
+            **({"width_genes": list(self.width_genes)} if self.width_genes is not None else {}),
         }
 
     @classmethod
@@ -192,6 +197,7 @@ class GAChromosome:
             fusion_hidden2=int(data.get("fusion_hidden2", 32)),
             fitness=float(data["fitness"]) if data.get("fitness") is not None else None,
             metadata=dict(data.get("metadata", {})),
+            width_genes=tuple(data["width_genes"]) if "width_genes" in data else None,
         )
 
 

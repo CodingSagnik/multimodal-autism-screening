@@ -1,4 +1,6 @@
-# Empirical Benchmark: Unimodal vs. Multimodal Screening Models
+# Historical repository benchmark
+
+This earlier evaluation reports **84.11%** balanced accuracy for GA-optimized fusion. See the [submitted benchmark](../submitted_benchmark.csv) for the article values and the [results provenance](../RESULTS_PROVENANCE.md) for the saved evidence supporting the **80.55%** aggregate.
 
 | Model Architecture | Bal. Acc | Macro F1 | ROC-AUC | PR-AUC | Sensitivity (ASD) | Specificity (Ctrl) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |

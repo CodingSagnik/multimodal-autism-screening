@@ -38,6 +38,9 @@ class AcousticCNNModel(nn.Module):
         in_channels: int = 1,
         embedding_dim: int = 128,
         dropout: float = 0.3,
+        normalization_groups: int = 32,
+        pool_third_stage: bool = False,
+        linear_projection: bool = False,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -55,7 +58,7 @@ class AcousticCNNModel(nn.Module):
                 padding=1,
                 bias=False,
             ),
-            nn.GroupNorm(num_groups=32, num_channels=32),
+            nn.GroupNorm(num_groups=normalization_groups, num_channels=32),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(kernel_size=(2, 2)),
         )
@@ -72,7 +75,7 @@ class AcousticCNNModel(nn.Module):
                 padding=1,
                 bias=False,
             ),
-            nn.GroupNorm(num_groups=32, num_channels=64),
+            nn.GroupNorm(num_groups=normalization_groups, num_channels=64),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(kernel_size=(2, 2)),
         )
@@ -89,20 +92,19 @@ class AcousticCNNModel(nn.Module):
                 padding=1,
                 bias=False,
             ),
-            nn.GroupNorm(num_groups=32, num_channels=128),
+            nn.GroupNorm(num_groups=normalization_groups, num_channels=128),
             nn.ReLU(inplace=True),
+            *([nn.MaxPool2d(kernel_size=2)] if pool_third_stage else []),
             nn.AdaptiveAvgPool2d(output_size=(1, 1)),
         )
 
         # ----------------------------------------------------------------------
         # Stage 4: Projection to standardized 128-dimensional embedding space
         # ----------------------------------------------------------------------
-        self.projector = nn.Sequential(
-            nn.Linear(128, embedding_dim),
-            nn.LayerNorm(embedding_dim),
-            nn.ReLU(inplace=True),
-            nn.Dropout(p=dropout),
-        )
+        projection = [nn.Linear(128, embedding_dim), nn.LayerNorm(embedding_dim)]
+        if not linear_projection:
+            projection.extend([nn.ReLU(inplace=True), nn.Dropout(p=dropout)])
+        self.projector = nn.Sequential(*projection)
 
         # ----------------------------------------------------------------------
         # Stage 5: Standalone binary classification head for unimodal baseline

@@ -180,6 +180,7 @@ def extract_embeddings(
     max_length: int = 128,
     pooling: str = "cls",
     device: Optional[str] = None,
+    model_revision: Optional[str] = None,
 ) -> torch.Tensor:
     """
     Extracts pooled dense embeddings for a list of clinical texts using a HuggingFace model.
@@ -199,8 +200,8 @@ def extract_embeddings(
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
     logger.info(f"Loading tokenizer and model '{model_name}' on device '{device}'...")
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModel.from_pretrained(model_name)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, revision=model_revision)
+    model = AutoModel.from_pretrained(model_name, revision=model_revision)
     model.to(device)
     model.eval()
 

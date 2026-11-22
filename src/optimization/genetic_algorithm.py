@@ -14,7 +14,7 @@ import csv
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -65,6 +65,10 @@ class GeneticAlgorithmEngine:
         log_dir: Union[str, Path] = Path("models/ga_logs"),
         device: str = "auto",
         verbose: bool = True,
+        fitness_function: Optional[Callable[[GAChromosome], float]] = None,
+        include_baseline: bool = True,
+        continuous_operators: bool = False,
+        lhs_trials: int = 1,
     ):
         self.dataset = dataset
         self.population_size = population_size
@@ -82,6 +86,12 @@ class GeneticAlgorithmEngine:
         self.random_seed = random_seed
         self.device = device
         self.verbose = verbose
+        self.fitness_function = fitness_function
+        self.include_baseline = include_baseline
+        self.continuous_operators = continuous_operators
+        if lhs_trials < 1 or (lhs_trials > 1 and population_size < 2):
+            raise ValueError("Maximin LHS requires positive trial count and at least two candidates.")
+        self.lhs_trials = lhs_trials
 
         self.checkpoint_dir = Path(checkpoint_dir)
         self.log_dir = Path(log_dir)
@@ -98,20 +108,22 @@ class GeneticAlgorithmEngine:
         Initializes the population via Latin Hypercube Sampling.
         Injects a default baseline chromosome (weights=1.0, default lr/wd) as individual 0.
         """
-        samples = latin_hypercube_sampling(self.population_size, 9, self.rng)
-        pop: List[GAChromosome] = []
+        designs = (latin_hypercube_sampling(self.population_size, 9, self.rng) for _ in range(self.lhs_trials))
 
-        # Individual 0: Standard canonical default
-        canonical = GAChromosome()
-        pop.append(canonical)
+        def minimum_squared_distance(design):
+            rows, cols = np.triu_indices(len(design), k=1)
+            return float(np.square(design[rows] - design[cols]).sum(axis=1).min())
 
-        # Remaining individuals from LHS
-        for i in range(1, self.population_size):
-            chrom = GAChromosome.from_gene_vector(samples[i])
-            pop.append(chrom)
+        samples = next(designs) if self.lhs_trials == 1 else max(designs, key=minimum_squared_distance)
+        pop = [self._decode_genes(genes) for genes in samples]
+        if self.include_baseline:
+            pop[0] = GAChromosome()
 
         self.population = pop
         return pop
+
+    def _decode_genes(self, genes: np.ndarray) -> GAChromosome:
+        return GAChromosome.from_gene_vector(genes, continuous_widths=self.continuous_operators)
 
     def evaluate_population(self, population: List[GAChromosome]) -> None:
         """
@@ -119,6 +131,9 @@ class GeneticAlgorithmEngine:
         """
         for i, chrom in enumerate(population):
             if chrom.fitness is None:
+                if self.fitness_function is not None:
+                    chrom.fitness = self.fitness_function(chrom)
+                    continue
                 chrom_seed = self.random_seed + i * 100
                 evaluate_chromosome_fitness(
                     chromosome=chrom,
@@ -153,6 +168,12 @@ class GeneticAlgorithmEngine:
 
         g1 = parent1.to_gene_vector()
         g2 = parent2.to_gene_vector()
+        if self.continuous_operators:
+            u = self.rng.uniform(size=len(g1))
+            spread = np.where(u <= 0.5, 2 * u, 1 / (2 * (1 - u))) ** (1 / (self.eta_c + 1))
+            midpoint = (g1 + g2) / 2
+            offset = spread * (g1 - g2) / 2
+            return self._decode_genes(midpoint + offset), self._decode_genes(midpoint - offset)
         c1 = np.zeros_like(g1)
         c2 = np.zeros_like(g2)
 
@@ -188,8 +209,8 @@ class GeneticAlgorithmEngine:
                 c1[i] = g1[i]
                 c2[i] = g2[i]
 
-        child1 = GAChromosome.from_gene_vector(c1)
-        child2 = GAChromosome.from_gene_vector(c2)
+        child1 = self._decode_genes(c1)
+        child2 = self._decode_genes(c2)
         return child1, child2
 
     def polynomial_mutation(self, chromosome: GAChromosome) -> GAChromosome:
@@ -200,7 +221,7 @@ class GeneticAlgorithmEngine:
         g = chromosome.to_gene_vector()
         for i in range(len(g)):
             if self.rng.uniform() <= self.mutation_prob:
-                if i >= 7:  # Discrete architecture genes
+                if i >= 7 and not self.continuous_operators:
                     g[i] = self.rng.uniform(0.0, 1.0)
                 else:  # Continuous genes
                     y = g[i]
@@ -220,7 +241,7 @@ class GeneticAlgorithmEngine:
 
                     g[i] = np.clip(y + delta_q, 0.0, 1.0)
 
-        return GAChromosome.from_gene_vector(g)
+        return self._decode_genes(g)
 
     def log_generation(self, generation: int) -> Dict[str, Any]:
         """

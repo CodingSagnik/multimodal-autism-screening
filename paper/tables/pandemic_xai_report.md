@@ -12,7 +12,7 @@ This report analyzes multimodal feature attributions to differentiate **pandemic
 ## 2. Disentanglement Analysis
 The scatter plot below isolates each patient's attribution coordinates along the two diagnostic axes:
 
-![Pandemic Disentanglement Scatter](pandemic_disentanglement_scatter.png)
+![Pandemic Disentanglement Scatter](../figures/fig5_pandemic_disentanglement_scatter.png)
 
 ---
 

@@ -40,6 +40,7 @@ class ClinicalTextMLP(nn.Module):
         embedding_dim: int = 64,
         dropout1: float = 0.4,
         dropout2: float = 0.3,
+        normalize_hidden_layers: bool = True,
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -76,6 +77,10 @@ class ClinicalTextMLP(nn.Module):
             nn.LayerNorm(embedding_dim),
             nn.ReLU(inplace=True),
         )
+        if not normalize_hidden_layers:
+            # Equations 15 and 16 place normalization on the first and last projections.
+            self.block2 = nn.Sequential(self.block2[0], self.block2[2])
+            self.block3 = self.block3[:2]
 
         # ----------------------------------------------------------------------
         # Stage 4: Standalone binary classification head

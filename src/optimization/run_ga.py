@@ -131,6 +131,7 @@ def run_pipeline(
     resume: Optional[str] = None,
     checkpoint_dir: Path = Path("models/ga_checkpoints"),
     log_dir: Path = Path("models/ga_logs"),
+    paper_fig_dir: Optional[Path] = Path("paper/figures"),
 ) -> None:
     """
     Full GA optimization and post-hoc validation pipeline.
@@ -230,8 +231,7 @@ def run_pipeline(
     # 5. Generate Evolution Plots
     logger.info("\nGenerating Evolution Visualizations...")
     plot_evolution_telemetry(log_dir / "evolution_log.csv", log_dir)
-    paper_fig_dir = Path("paper/figures")
-    if paper_fig_dir.exists():
+    if paper_fig_dir is not None and paper_fig_dir.exists():
         plot_evolution_telemetry(log_dir / "evolution_log.csv", paper_fig_dir)
         import shutil
         if (paper_fig_dir / "fitness_curve.png").exists():
@@ -254,8 +254,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.smoke_test:
+        from tempfile import mkdtemp
+
+        output = Path(mkdtemp(prefix="autism-ga-smoke-"))
+        logger.info(f"Smoke-test outputs: {output}")
         run_pipeline(
-            population_size=2,
+            population_size=4,
             n_generations=1,
             fitness_folds=2,
             fitness_epochs=2,
@@ -263,6 +267,9 @@ if __name__ == "__main__":
             final_epochs=2,
             random_seed=args.seed,
             resume=args.resume,
+            checkpoint_dir=output / "checkpoints",
+            log_dir=output / "logs",
+            paper_fig_dir=None,
         )
     else:
         run_pipeline(

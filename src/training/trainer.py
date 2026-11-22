@@ -12,6 +12,7 @@ Features:
 
 import copy
 import logging
+import random
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -84,6 +85,7 @@ def compute_metrics(
         "pr_auc": pr_auc,
         "sensitivity": sensitivity,
         "specificity": specificity,
+        "brier_score": float(metrics.brier_score_loss(y_true, y_probs)),
     }
 
 
@@ -108,6 +110,7 @@ class AutismScreeningTrainer:
         use_weighted_sampler: bool = True,
         random_seed: int = 42,
         verbose: bool = False,
+        cosine_min_lr: Optional[float] = None,
     ):
         self.base_model = model
         self.dataset = dataset
@@ -122,6 +125,7 @@ class AutismScreeningTrainer:
         self.use_weighted_sampler = use_weighted_sampler
         self.random_seed = random_seed
         self.verbose = verbose
+        self.cosine_min_lr = cosine_min_lr
 
         # Determine target device
         if device == "auto":
@@ -133,6 +137,7 @@ class AutismScreeningTrainer:
         self._initial_state_dict = copy.deepcopy(model.state_dict())
 
     def _set_seed(self, seed: int):
+        random.seed(seed)
         torch.manual_seed(seed)
         np.random.seed(seed)
         if torch.cuda.is_available():
@@ -145,6 +150,17 @@ class AutismScreeningTrainer:
         self, model: nn.Module, loader: DataLoader
     ) -> Tuple[float, Dict[str, float]]:
         """Evaluates model on validation loader, returning (loss, metrics_dict)."""
+        loss, labels, probabilities = self._predict(model, loader)
+        results = compute_metrics(labels, probabilities)
+        results["loss"] = loss
+        return loss, results
+
+    def predict(self, model: nn.Module, indices: Sequence[int]) -> Tuple[np.ndarray, np.ndarray]:
+        loader = DataLoader(Subset(self.dataset, indices), batch_size=self.batch_size)
+        _, labels, probabilities = self._predict(model.to(self.device), loader)
+        return labels, probabilities
+
+    def _predict(self, model: nn.Module, loader: DataLoader) -> Tuple[float, np.ndarray, np.ndarray]:
         model.eval()
         criterion = nn.BCEWithLogitsLoss()
         total_loss = 0.0
@@ -182,15 +198,13 @@ class AutismScreeningTrainer:
                 all_labels.extend(labels.cpu().numpy().astype(int).tolist())
 
         mean_loss = total_loss / max(1, n_batches)
-        metrics_dict = compute_metrics(np.array(all_labels), np.array(all_probs))
-        metrics_dict["loss"] = mean_loss
-        return mean_loss, metrics_dict
+        return mean_loss, np.asarray(all_labels, dtype=int), np.asarray(all_probs, dtype=float)
 
     def train_one_fold(
-        self, fold_idx: int, train_indices: Sequence[int], val_indices: Sequence[int]
+        self, fold_idx: int, train_indices: Sequence[int], val_indices: Optional[Sequence[int]] = None
     ) -> Dict[str, Any]:
         """
-        Trains and validates a single cross-validation fold.
+        Fits a fold. Without validation indices, returns the final fixed-epoch checkpoint.
         """
         self._set_seed(self.random_seed + fold_idx)
 
@@ -212,7 +226,6 @@ class AutismScreeningTrainer:
 
         # Configure training sampler
         train_subset = Subset(self.dataset, train_indices)
-        val_subset = Subset(self.dataset, val_indices)
 
         if self.use_weighted_sampler and n_pos > 0 and n_neg > 0:
             w_pos = len(train_labels) / (2.0 * n_pos)
@@ -231,12 +244,19 @@ class AutismScreeningTrainer:
                 train_subset, batch_size=self.batch_size, shuffle=True
             )
 
-        val_loader = DataLoader(
-            val_subset, batch_size=self.batch_size, shuffle=False
+        val_loader = (
+            DataLoader(Subset(self.dataset, val_indices), batch_size=self.batch_size)
+            if val_indices is not None else None
         )
 
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay
+        )
+        scheduler = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=self.num_epochs, eta_min=self.cosine_min_lr
+            )
+            if self.cosine_min_lr is not None else None
         )
 
         best_score = -1.0  # Track balanced accuracy
@@ -279,6 +299,10 @@ class AutismScreeningTrainer:
 
             epoch_train_loss = running_loss / max(1, n_batches)
             train_losses.append(epoch_train_loss)
+            if scheduler is not None:
+                scheduler.step()
+            if val_loader is None:
+                continue
 
             # Evaluate on validation fold
             _, val_metrics = self._evaluate_epoch(model, val_loader)
@@ -306,6 +330,9 @@ class AutismScreeningTrainer:
                     if self.verbose:
                         logger.info(f"Fold {fold_idx+1}: Early stopping triggered at epoch {epoch}.")
                     break
+
+        if val_loader is None:
+            best_state = copy.deepcopy(model.state_dict())
 
         return {
             "fold_idx": fold_idx,

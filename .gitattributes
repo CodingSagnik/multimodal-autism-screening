@@ -1,0 +1,3 @@
+# Keep published provenance checksums stable across checkouts.
+paper/artifacts/recorded_ga/*.json text eol=lf
+paper/artifacts/recorded_ga/*.csv text eol=lf

@@ -1,0 +1,16 @@
+# Target environment for the reconstruction, CPython 3.11.
+torch==2.6.0
+torchvision==0.21.0
+numpy==1.26.4
+scipy==1.15.2
+pandas==2.2.3
+scikit-learn==1.6.1
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.21
+librosa==0.11.0
+soundfile==0.13.1
+transformers==4.49.0
+tqdm==4.67.1
+matplotlib==3.10.1
+shap==0.47.2
+lime==0.2.0.1

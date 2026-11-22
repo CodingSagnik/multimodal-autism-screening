@@ -20,6 +20,7 @@ import logging
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional, Tuple, Union
+from uuid import uuid4
 
 import matplotlib
 matplotlib.use("Agg")
@@ -56,9 +57,9 @@ logger = logging.getLogger(__name__)
 
 class UnimodalVisionAdapter(nn.Module):
     """Wraps VisionLandmarkModel to conform to the multimodal training API."""
-    def __init__(self):
+    def __init__(self, model: Optional[VisionLandmarkModel] = None):
         super().__init__()
-        self.model = VisionLandmarkModel(embedding_dim=128)
+        self.model = model if model is not None else VisionLandmarkModel(embedding_dim=128)
 
     def forward(
         self,
@@ -73,9 +74,9 @@ class UnimodalVisionAdapter(nn.Module):
 
 class UnimodalAudioAdapter(nn.Module):
     """Wraps AcousticCNNModel to conform to the multimodal training API."""
-    def __init__(self):
+    def __init__(self, model: Optional[AcousticCNNModel] = None):
         super().__init__()
-        self.model = AcousticCNNModel(embedding_dim=128)
+        self.model = model if model is not None else AcousticCNNModel(embedding_dim=128)
 
     def forward(
         self,
@@ -92,9 +93,9 @@ class UnimodalAudioAdapter(nn.Module):
 
 class UnimodalTextAdapter(nn.Module):
     """Wraps ClinicalTextMLP to conform to the multimodal training API."""
-    def __init__(self):
+    def __init__(self, model: Optional[ClinicalTextMLP] = None):
         super().__init__()
-        self.model = ClinicalTextMLP(embedding_dim=64)
+        self.model = model if model is not None else ClinicalTextMLP(embedding_dim=64)
 
     def forward(
         self,
@@ -126,9 +127,10 @@ class ModelBenchmarkEvaluator:
         num_epochs: int = 35,
         batch_size: int = 16,
         random_seed: int = 42,
-        tables_dir: Union[str, Path] = Path("paper/tables"),
-        figures_dir: Union[str, Path] = Path("paper/figures"),
+        tables_dir: Optional[Union[str, Path]] = None,
+        figures_dir: Optional[Union[str, Path]] = None,
         device: str = "auto",
+        evaluation_description: Optional[str] = None,
     ):
         self.dataset = dataset
         self.n_folds = n_folds
@@ -136,7 +138,14 @@ class ModelBenchmarkEvaluator:
         self.batch_size = batch_size
         self.random_seed = random_seed
         self.device = device
+        self.evaluation_description = evaluation_description or (
+            f"{n_folds}-fold stratified cross-validation on {len(dataset)} aligned clips"
+        )
 
+        if tables_dir is None or figures_dir is None:
+            output = Path("runs") / f"legacy-benchmark-{uuid4()}"
+            tables_dir = output / "tables" if tables_dir is None else tables_dir
+            figures_dir = output / "figures" if figures_dir is None else figures_dir
         self.tables_dir = Path(tables_dir)
         self.figures_dir = Path(figures_dir)
         self.tables_dir.mkdir(parents=True, exist_ok=True)
@@ -151,6 +160,11 @@ class ModelBenchmarkEvaluator:
         """
         Executes stratified cross-validation across all 6 model configurations.
         """
+        if ga_chromosome_path is None:
+            raise ValueError("Supply a GA chromosome from an actual optimization run.")
+        ga_path = Path(ga_chromosome_path)
+        with ga_path.open(encoding="utf-8") as source:
+            chrom = GAChromosome.from_dict(json.load(source))
         logger.info("=" * 70)
         logger.info(f"Executing {self.n_folds}-Fold Cross-Validation Empirical Benchmark")
         logger.info("=" * 70)
@@ -238,26 +252,8 @@ class ModelBenchmarkEvaluator:
 
         # 6. Trimodal Late Fusion (GA-Optimized)
         logger.info("\n[6/6] Evaluating Trimodal Late Fusion (GA-Optimized Architecture & Weights)...")
-        ga_path = Path(ga_chromosome_path) if ga_chromosome_path else None
-        if ga_path and ga_path.exists():
-            with open(ga_path, "r", encoding="utf-8") as f:
-                chrom_data = json.load(f)
-            chrom = GAChromosome.from_dict(chrom_data)
-            logger.info(f"  Loaded GA Chromosome from {ga_path}")
-            logger.info(f"  Weights: V={chrom.w_vision:.2f}, A={chrom.w_audio:.2f}, T={chrom.w_text:.2f}")
-        else:
-            chrom = GAChromosome(
-                w_vision=1.25,
-                w_audio=0.85,
-                w_text=1.10,
-                learning_rate=8e-4,
-                weight_decay=5e-5,
-                dropout1=0.35,
-                dropout2=0.15,
-                fusion_hidden1=128,
-                fusion_hidden2=32,
-            )
-            logger.info("  Using standard optimized chromosome configuration.")
+        logger.info(f"  Loaded GA Chromosome from {ga_path}")
+        logger.info(f"  Weights: V={chrom.w_vision:.2f}, A={chrom.w_audio:.2f}, T={chrom.w_text:.2f}")
 
         ga_model = chrom.build_model()
         trainer_ga = AutismScreeningTrainer(
@@ -329,7 +325,7 @@ class ModelBenchmarkEvaluator:
         ]
         for _, r in df.iterrows():
             md_lines.append("| " + " | ".join(str(r[h]) for h in headers) + " |")
-        md_lines.append("\n*All models evaluated via Stratified Cross-Validation on the AV-ASD cohort ($N=171$).*\n")
+        md_lines.append(f"\n*Evaluation used {self.evaluation_description}.*\n")
 
         with open(md_path, "w", encoding="utf-8") as f:
             f.write("\n".join(md_lines))
@@ -347,7 +343,8 @@ class ModelBenchmarkEvaluator:
         latex_lines = [
             r"\begin{table*}[t]",
             r"\centering",
-            r"\caption{\textbf{Empirical Performance Comparison across Modality Configurations.} All models evaluated across 5-fold stratified cross-validation on the aligned AV-ASD cohort ($N=171$). Results reported as mean $\pm$ standard deviation. Bold indicates the highest performing model across each metric.}",
+            r"\caption{Empirical performance comparison. Evaluation used "
+            + self.evaluation_description + r". Results are mean $\pm$ standard deviation.}",
             r"\label{tab:model_benchmark}",
             r"\small",
             r"\begin{tabular}{lcccccc}",
@@ -356,22 +353,8 @@ class ModelBenchmarkEvaluator:
             r"\midrule",
         ]
 
-        for r in rows:
-            name = r["Model Architecture"]
-            is_ga = "GA-Optimized" in name
-            prefix = r"\textbf{" if is_ga else ""
-            suffix = r"}" if is_ga else ""
-
-            line = (
-                f"{prefix}{name}{suffix} & "
-                f"{prefix}{r['Bal. Acc']}{suffix} & "
-                f"{prefix}{r['Macro F1']}{suffix} & "
-                f"{prefix}{r['ROC-AUC']}{suffix} & "
-                f"{prefix}{r['PR-AUC']}{suffix} & "
-                f"{prefix}{r['Sensitivity (ASD)']}{suffix} & "
-                f"{prefix}{r['Specificity (Ctrl)']}{suffix} \\\\"
-            )
-            latex_lines.append(line)
+        for row in rows:
+            latex_lines.append(" & ".join(row.values()).replace(" ± ", r" $\pm$ ") + r" \\")
 
         latex_lines.extend([
             r"\bottomrule",

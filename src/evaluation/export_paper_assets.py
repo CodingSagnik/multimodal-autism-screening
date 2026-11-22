@@ -213,23 +213,20 @@ def export_all_paper_assets(
     logger.info(f"Loaded dataset with {len(dataset)} aligned samples.")
 
     # Load GA Chromosome
-    if ga_checkpoint_path.exists():
-        with open(ga_checkpoint_path, "r", encoding="utf-8") as f:
-            chrom_dict = json.load(f)
-        chrom = GAChromosome.from_dict(chrom_dict)
-    else:
-        chrom = GAChromosome(w_vision=1.25, w_audio=0.85, w_text=1.10)
+    with open(ga_checkpoint_path, "r", encoding="utf-8") as f:
+        chrom = GAChromosome.from_dict(json.load(f))
 
     model = chrom.build_model()
     model.eval()
 
     # Load trained weights if final_model.pt exists
     weights_path = Path("models/ga_checkpoints/final_model.pt")
-    if weights_path.exists():
-        ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
-        if "model_state_dict" in ckpt:
-            model.load_state_dict(ckpt["model_state_dict"])
-        logger.info(f"Loaded trained model weights from {weights_path}")
+    ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
+    trained_chromosome = GAChromosome.from_dict(ckpt["chromosome"])
+    if not np.array_equal(chrom.to_gene_vector(), trained_chromosome.to_gene_vector()):
+        raise ValueError("The trained weights and chromosome are from different configurations.")
+    model.load_state_dict(ckpt["model_state_dict"])
+    logger.info(f"Loaded trained model weights from {weights_path}")
 
     # 1. Figure 1: Pipeline Diagram
     generate_pipeline_diagram(output_figures_dir / "fig1_multimodal_architecture_pipeline.png")
