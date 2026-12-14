@@ -103,6 +103,15 @@ checkpoints/
 /IEEE_Access_Capstone_Paper.pdf
 /paper/Final_Journal.tex
 /paper/Final_Journal old.tex
+/paper/Submitted_Journal.tex
+/paper/Final_Journal_Revision_Draft.pdf
+/paper/revised_results.tex
+/paper/figures/
+/paper/av_asd_cohort.csv
+/paper/ETHICS_DETERMINATION_REQUEST.md
+/paper/REVIEWER_RESPONSE_DRAFT.md
+/primary_review.csv
+/independent_review.csv
 /paper/_local_provenance/
 /src/evaluation/generate_full_journal_paper.py
 
@@ -111,7 +120,6 @@ checkpoints/
 *.fdb_latexmk
 *.fls
 *.synctex.gz
-/paper/figures/fitness_curve.png
 /paper/tables/pandemic_disentanglement_scatter.png
 /paper/tables/heatmap_*.png
 /paper/tables/spectrogram_*.png

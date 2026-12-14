@@ -233,7 +233,7 @@ class MultimodalSHAPExplainer:
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
         mean_imp = results["mean_abs_modality"]
-        modalities = ["Vision\n(Landmarks)", "Audio\n(Acoustic CNN)", "Text\n(Clinical NLP)"]
+        modalities = results.get("modality_labels", ["Vision\n(Landmarks)", "Audio\n(Acoustic CNN)", "Text\n(Clinical NLP)"])
         values = [mean_imp["vision"], mean_imp["audio"], mean_imp["text"]]
         colors = ["#2b5c8f", "#d95f02", "#7570b3"]
 

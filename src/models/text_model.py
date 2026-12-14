@@ -41,10 +41,12 @@ class ClinicalTextMLP(nn.Module):
         dropout1: float = 0.4,
         dropout2: float = 0.3,
         normalize_hidden_layers: bool = True,
+        mask_empty_input: bool = False,
     ):
         super().__init__()
         self.input_dim = input_dim
         self.embedding_dim = embedding_dim
+        self.mask_empty_input = mask_empty_input
 
         # ----------------------------------------------------------------------
         # Stage 1: Dimensionality reduction & initial regularization
@@ -114,6 +116,8 @@ class ClinicalTextMLP(nn.Module):
         h1 = self.block1(x)
         h2 = self.block2(h1)
         embedding = self.block3(h2)  # [B, 64]
+        if self.mask_empty_input:
+            embedding = embedding.masked_fill(~x.ne(0).any(dim=1, keepdim=True), 0.0)
 
         if return_features:
             return embedding

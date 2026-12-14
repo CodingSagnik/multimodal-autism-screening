@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "early-autism-screening"
 version = "0.2.0"
-description = "Multimodal Deep Learning Architecture for Early Autism Spectrum Disorder (ASD) Screening"
+description = "Multimodal recognition of annotated autism-related behaviors in AV-ASD video clips"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -22,3 +22,6 @@ dependencies = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.data_processing" = ["speech_review_player.html"]

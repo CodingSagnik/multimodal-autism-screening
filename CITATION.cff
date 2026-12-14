@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-message: Cite this repository version when using the reconstruction code. The associated article was submitted to IEEE Access.
-title: "Multimodal Early Autism Screening: Distinguishing Pandemic-Induced Environmental Delays via Evolutionary Late Fusion and Explainable Artificial Intelligence"
+message: Cite this repository version when using the behavior recognition benchmark or its evaluation code.
+title: "Multimodal Recognition of Annotated Autism-Related Behaviors in Online Video Clips"
 type: software
 repository-code: "https://github.com/CodingSagnik/multimodal-autism-screening"
 authors:

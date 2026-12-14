@@ -21,6 +21,8 @@ AUDIO_RATE = 16_000
 VIDEO_FRAMES = 50
 VIDEO_RATE = 5
 AUDIO_FRAMES = 313
+FEATURE_PROTOCOL = "avasd-behavior-v2"
+UNAVAILABLE_SPEECH = {"no_intelligible_child_speech", "non_english", "uncertain_speaker", "overlapping_speech"}
 DIAGNOSTIC_TERMS = re.compile(
     r"\b(?:autism spectrum disorder|autism|autistic|ASD|ADOS(?:-2)?|DSM(?:-5)?|"
     r"M-CHAT(?:-R/F)?|Asperger(?:'s)?)\b", re.IGNORECASE
@@ -64,15 +66,23 @@ def read_cohort(path: Path, annotations: Path) -> list[dict]:
     return sorted(cohort, key=lambda clip: clip["clip_id"])
 
 
-def read_reviewed_intervals(path: Path, clip_ids: set[str]) -> dict:
+def read_reviewed_intervals(path: Path, clip_ids: set[str], *, statuses=None) -> dict:
     """A blank start/end pair explicitly records a reviewed clip without child speech."""
     intervals: dict[str, list] = {}
     with path.open(newline="", encoding="utf-8-sig") as source:
         for row in csv.DictReader(source):
             clip_id = row["clip_id"]
-            start, end = row["start_seconds"], row["end_seconds"]
+            start, end = row["start_seconds"].strip(), row["end_seconds"].strip()
             if clip_id not in clip_ids:
                 raise ValueError(f"Unknown clip in speech review: {clip_id}.")
+            status = row.get("status", "english_child_speech" if start and end else "no_intelligible_child_speech")
+            status = status.strip()
+            if (status not in UNAVAILABLE_SPEECH | {"english_child_speech"}
+                    or (status == "english_child_speech") != bool(start and end) or bool(start) != bool(end)):
+                raise ValueError(f"Missing or inconsistent speech-review status for {clip_id}.")
+            if statuses is not None:
+                if statuses.setdefault(clip_id, status) != status:
+                    raise ValueError(f"Conflicting speech-review statuses for {clip_id}.")
             spans = intervals.setdefault(clip_id, [])
             if not start and not end:
                 spans.append(None)
@@ -98,10 +108,13 @@ def read_reviewed_intervals(path: Path, clip_ids: set[str]) -> dict:
 def read_landmarks(path: Path) -> list[int]:
     regions = json.loads(path.read_text(encoding="utf-8-sig"))
     indices = []
-    for region, count in (("eyes", 32), ("lips", 36), ("brows", 24)):
+    names = ("eyes", "lips", "brows")
+    if tuple(len(regions[name]) for name in names) not in ((32, 36, 24), (32, 40, 20)):
+        raise ValueError("Use 32 eye indices and either 36 lip / 24 brow or 40 lip / 20 brow indices.")
+    for region in names:
         subset = regions[region]
-        if len(subset) != count or any(type(i) is not int or not 0 <= i < 468 for i in subset):
-            raise ValueError(f"Expected {count} mesh indices in the {region} region.")
+        if any(type(i) is not int or not 0 <= i < 468 for i in subset):
+            raise ValueError(f"Invalid mesh indices in the {region} region.")
         indices.extend(subset)
     if len(set(indices)) != 92:
         raise ValueError("The landmark regions must contain 92 distinct indices.")
@@ -149,6 +162,7 @@ def extract_audio(waveform: np.ndarray) -> np.ndarray:
     mfcc = librosa.feature.mfcc(
         y=waveform, sr=AUDIO_RATE, n_mfcc=40, n_mels=40, fmin=50, fmax=8000,
         n_fft=512, hop_length=160, win_length=400, window="hann", htk=True,
+        center=True, pad_mode="constant",
     )
     # A 10 ms hop yields about 1000 frames. Pool to the reported network input width.
     return torch.nn.functional.adaptive_avg_pool1d(torch.from_numpy(mfcc), AUDIO_FRAMES).numpy()
@@ -176,7 +190,9 @@ def prepare(args) -> None:
         if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
             raise ValueError("Model revisions must be full Hugging Face Git commit hashes.")
     cohort = read_cohort(args.cohort, args.annotations)
-    intervals = read_reviewed_intervals(args.speech_intervals, {clip["clip_id"] for clip in cohort})
+    speech_statuses = {}
+    intervals = read_reviewed_intervals(args.speech_intervals, {clip["clip_id"] for clip in cohort},
+                                        statuses=speech_statuses)
     indices = read_landmarks(args.landmark_indices)
     paths = [(args.raw_video / f"{clip['clip_id']}.mp4", args.raw_audio / f"{clip['clip_id']}.wav") for clip in cohort]
     missing = [path for pair in paths for path in pair if not path.is_file()]
@@ -184,6 +200,8 @@ def prepare(args) -> None:
         raise FileNotFoundError(f"{len(missing)} media files are missing, including {missing[0]}.")
     args.output.mkdir(parents=True, exist_ok=False)
     extractor = MediaPipeFaceMeshExtractor(model_path=args.face_model)
+    if not extractor.use_tasks_api:
+        raise RuntimeError("The revised protocol requires the MediaPipe Tasks Face Landmarker with iris landmarks.")
     asr_device = 0 if torch.cuda.is_available() else -1
     asr = pipeline("automatic-speech-recognition", model=MODEL_IDS["asr"],
                    revision=args.whisper_revision, device=asr_device)
@@ -199,15 +217,19 @@ def prepare(args) -> None:
         media_hashes[clip_id] = {"video": sha256(vp), "audio": sha256(ap)}
         feature_records.append((clip_id, video, mask, extract_audio(waveform)))
         texts.append(extract_text(waveform, intervals[clip_id], asr))
-    text_features = extract_embeddings(texts, model_name=MODEL_IDS["text"], pooling="cls",
-                                       max_length=256, model_revision=args.distilbert_revision)
+    present = [i for i, transcript in enumerate(texts) if transcript]
+    if not present:
+        raise ValueError("A trimodal benchmark requires at least one usable reviewed child-speech transcript.")
+    text_features = torch.zeros((len(texts), 768), dtype=torch.float32)
+    text_features[present] = extract_embeddings([texts[i] for i in present], model_name=MODEL_IDS["text"], pooling="cls",
+                                               max_length=256, model_revision=args.distilbert_revision)
     hashes = {}
     for (clip_id, video, mask, audio), text in zip(feature_records, text_features):
         path = args.output / f"{clip_id}.npz"
         np.savez_compressed(path, video=video, video_mask=mask, audio=audio, text=text.numpy())
         hashes[clip_id] = sha256(path)
     provenance = {
-        "protocol": "ieee-access-reconstruction-v1",
+        "protocol": FEATURE_PROTOCOL,
         "extractor_sha256": sha256(Path(__file__)),
         "packages": {
             name: importlib.metadata.version(name)
@@ -215,6 +237,13 @@ def prepare(args) -> None:
         },
         "cohort_sha256": sha256(args.cohort), "annotations_sha256": sha256(args.annotations),
         "speech_review_sha256": sha256(args.speech_intervals), "landmarks_sha256": sha256(args.landmark_indices),
+        "landmark_regions": json.loads(args.landmark_indices.read_text(encoding="utf-8-sig")),
+        "speech_review_counts": {
+            str(label): {status: sum(clip["label"] == label and speech_statuses[clip["clip_id"]] == status
+                                     for clip in cohort) for status in sorted(set(speech_statuses.values()))}
+            for label in (0, 1)
+        },
+        "text_missing": "zero raw vector and zero latent embedding; applies to unavailable speech or empty filtered ASR",
         "face_model_sha256": sha256(args.face_model),
         "whisper": [MODEL_IDS["asr"], args.whisper_revision],
         "distilbert": [MODEL_IDS["text"], args.distilbert_revision],
@@ -235,7 +264,7 @@ class PaperFeatureDataset(Dataset):
         self.groups = [clip["source_group"] for clip in self.cohort]
         hashes = self.provenance["feature_sha256"]
         if (
-            self.provenance["protocol"] != "ieee-access-reconstruction-v1"
+            self.provenance["protocol"] not in ("ieee-access-reconstruction-v1", FEATURE_PROTOCOL)
             or self.provenance["cohort_sha256"] != sha256(cohort_path)
             or self.provenance["annotations_sha256"] != sha256(annotations)
             or set(hashes) != set(self.active_ids)

@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local speech review</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #192f37; background: #f1f6f5; }
+  body { max-width: 63rem; margin: auto; padding: 1.4rem; }
+  h1, h2 { margin: .25rem 0 .65rem; }
+  h2 { font-size: 1.07rem; }
+  p { line-height: 1.55; margin: .35rem 0 1rem; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+  .layout { display: grid; grid-template-columns: 1.25fr 1fr; gap: 1rem; margin-top: 1rem; }
+  section { background: white; padding: 1rem; border: 1px solid #cbd8d5; border-radius: .65rem; }
+  label { display: inline-flex; gap: .35rem; align-items: center; }
+  select, button, input { font: inherit; border: 1px solid #a1b5b2; border-radius: .35rem; padding: .35rem .55rem; background: white; color: inherit; }
+  button { cursor: pointer; }
+  button.primary { background: #0c5753; color: white; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #16837b; outline-offset: 2px; }
+  video { width: 100%; max-height: 55vh; background: #101d23; border-radius: .4rem; }
+  input { width: 5.2rem; }
+  #message { margin-top: .8rem; font-weight: 600; }
+  #accepted { padding-left: 1.25rem; }
+  .field { margin-top: .7rem; }
+  @media (max-width: 740px) { .layout { grid-template-columns: 1fr; } }
+</style>
+<main>
+  <h1>Local speech review</h1>
+  <p>Review the first ten seconds, or the whole clip if it is shorter. Suggested windows may contain adults or miss quiet child speech. Check the speaker using the video before recording a decision.</p>
+  <div class="row">
+    <label>Worksheet <select id="mode"><option value="primary">Primary review</option><option value="independent">Second review</option></select></label>
+    <button id="previous" type="button">Previous</button>
+    <label>Clip <select id="clip"></select></label>
+    <button id="next" type="button">Next</button>
+    <button id="export" type="button" class="primary">Export reviewed CSV</button>
+    <output id="progress" aria-live="polite"></output>
+  </div>
+  <div class="layout">
+    <section>
+      <h2>Recording</h2>
+      <video id="video" controls preload="metadata" playsinline></video>
+      <div class="row field">
+        <button id="playAll" type="button">Play review window</button>
+        <output id="clock"></output>
+      </div>
+      <p id="playbackError" role="status"></p>
+      <div id="candidatePanel">
+        <h2>Suggested speech windows</h2>
+        <p>Select a window to play it and copy its times to the fields.</p>
+        <div id="suggestions" class="row"></div>
+      </div>
+    </section>
+    <section>
+      <h2>Confirmed English child speech</h2>
+      <div class="row">
+        <label>Start (s) <input id="start" type="number" min="0" step="0.001"></label>
+        <button id="markStart" type="button">Use current time</button>
+      </div>
+      <div class="row field">
+        <label>End (s) <input id="end" type="number" min="0" step="0.001"></label>
+        <button id="markEnd" type="button">Use current time</button>
+      </div>
+      <div class="row field">
+        <button id="preview" type="button">Preview marked interval</button>
+        <button id="add" type="button" class="primary">Save confirmed interval</button>
+      </div>
+      <ul id="accepted"></ul>
+      <h2>No usable interval</h2>
+      <div class="row">
+        <label>Reason <select id="reason">
+          <option value="">Choose a reason</option>
+          <option value="no_intelligible_child_speech">No intelligible child speech</option>
+          <option value="non_english">Only non-English child speech</option>
+          <option value="uncertain_speaker">Uncertain speaker</option>
+          <option value="overlapping_speech">Adult overlap</option>
+        </select></label>
+        <button id="saveReason" type="button">Save reason</button>
+      </div>
+      <p id="message" role="status"></p>
+    </section>
+  </div>
+  <p>Export a copy at the end of each session. Keep it local. Reviewers sharing a computer should use separate browser profiles.</p>
+</main>
+<script id="reviewData" type="application/json">__REVIEW_DATA__</script>
+<script>
+  const $ = id => document.getElementById(id);
+  const data = JSON.parse($("reviewData").textContent);
+  const video = $("video");
+  let clipList = [], current = null, entries = {}, stopTime = null;
+  const rounded = time => time.toFixed(3);
+  const notice = message => { $("message").textContent = message; };
+  const storageKey = () => "avasd-speech-review:" + $("mode").value;
+  const windowEnd = () => Math.floor(1000 * Math.min(current.duration, video.duration || current.duration)) / 1000;
+  function persist() {
+    try {
+      localStorage.setItem(storageKey(), JSON.stringify(entries));
+      notice("Saved in this browser. Export a copy when you finish.");
+    } catch {
+      notice("Saved for this session. Export the CSV before closing the page.");
+    }
+    showEntries();
+  }
+  function selectMode() {
+    clipList = data.clips.filter(clip => $("mode").value === "primary" || clip.independent);
+    $("candidatePanel").hidden = $("mode").value === "independent";
+    try { entries = JSON.parse(localStorage.getItem(storageKey()) || "{}"); }
+    catch { entries = {}; }
+    $("clip").replaceChildren(...clipList.map(clip => new Option(clip.id, clip.id)));
+    selectClip();
+  }
+  function selectClip() {
+    video.pause();
+    stopTime = null;
+    current = clipList[$("clip").selectedIndex];
+    $("previous").disabled = $("clip").selectedIndex <= 0;
+    $("next").disabled = $("clip").selectedIndex >= clipList.length - 1;
+    if (!current) return;
+    video.src = current.video;
+    $("playbackError").textContent = "";
+    $("clock").textContent = "0.000 s";
+    $("start").value = "";
+    $("end").value = "";
+    notice("");
+    $("suggestions").replaceChildren(...current.suggestions.map(([start, end]) => {
+      const button = document.createElement("button");
+      button.textContent = rounded(start) + "–" + rounded(end) + " s";
+      button.onclick = () => {
+        $("start").value = rounded(start);
+        $("end").value = rounded(Math.min(end, windowEnd()));
+        play(start, Math.min(end, windowEnd()));
+      };
+      return button;
+    }));
+    if (!current.suggestions.length) $("suggestions").textContent = "No suggestions. Play the full review window.";
+    showEntries();
+  }
+  function showEntries() {
+    const entry = entries[current.id];
+    $("accepted").replaceChildren(...(entry?.spans || []).map(([start, end], i) => {
+      const item = document.createElement("li");
+      item.textContent = rounded(start) + "–" + rounded(end) + " s ";
+      const remove = document.createElement("button");
+      remove.textContent = "Remove";
+      remove.onclick = () => {
+        entry.spans.splice(i, 1);
+        if (!entry.spans.length) delete entries[current.id];
+        persist();
+      };
+      item.append(remove);
+      return item;
+    }));
+    $("reason").value = entry?.reason || "";
+    const count = clipList.filter(clip => entries[clip.id]).length;
+    $("progress").textContent = count + " of " + clipList.length + " clips with saved decisions";
+    $("export").disabled = count === 0;
+  }
+  function marked() {
+    const start = $("start").valueAsNumber, end = $("end").valueAsNumber;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > windowEnd()) {
+      notice("Enter an ordered start and end within the review window.");
+      return null;
+    }
+    return [start, end];
+  }
+  function play(start, end) {
+    if (!Number.isFinite(video.duration)) {
+      notice("Wait for the local video to load.");
+      return;
+    }
+    video.currentTime = start;
+    stopTime = end;
+    video.play().catch(() => notice("Playback is unavailable. Try opening the page in Edge or Chrome."));
+  }
+  video.onpause = () => {
+    if (video.paused) stopTime = null;
+  };
+  video.onseeking = () => {
+    if (stopTime !== null && video.currentTime >= stopTime) stopTime = null;
+  };
+  video.ontimeupdate = () => {
+    if (!current) return;
+    const limit = windowEnd();
+    if (!video.seeking && video.currentTime >= (stopTime ?? limit)) {
+      stopTime = null;
+      video.pause();
+      if (video.currentTime > limit) video.currentTime = limit;
+    }
+    $("clock").textContent = rounded(video.currentTime) + " s · Review ends at " + rounded(limit) + " s";
+  };
+  video.onerror = () => {
+    $("playbackError").textContent = "This local recording could not be loaded. Keep the page in its generated folder.";
+  };
+  $("mode").onchange = selectMode;
+  $("clip").onchange = selectClip;
+  $("previous").onclick = () => { $("clip").selectedIndex--; selectClip(); };
+  $("next").onclick = () => { $("clip").selectedIndex++; selectClip(); };
+  $("playAll").onclick = () => play(0, windowEnd());
+  $("markStart").onclick = () => { $("start").value = rounded(video.currentTime); };
+  $("markEnd").onclick = () => { $("end").value = rounded(video.currentTime); };
+  $("preview").onclick = () => { const span = marked(); if (span) play(...span); };
+  $("add").onclick = () => {
+    const span = marked();
+    if (!span) return;
+    const spans = entries[current.id]?.spans || [];
+    if (spans.some(([start, end]) => start < span[1] && span[0] < end)) {
+      notice("This overlaps an interval already saved. Remove the old interval before replacing it.");
+      return;
+    }
+    entries[current.id] = {spans: [...spans, span].sort((a, b) => a[0] - b[0])};
+    persist();
+  };
+  $("saveReason").onclick = () => {
+    if (entries[current.id]?.spans?.length) {
+      notice("Remove the confirmed intervals before saving a no-usable-interval reason.");
+      return;
+    }
+    const reason = $("reason").value;
+    if (!reason) { notice("Choose a reason first."); return; }
+    entries[current.id] = {reason};
+    persist();
+  };
+  $("export").onclick = () => {
+    const rows = ["clip_id,start_seconds,end_seconds,status"];
+    for (const clip of clipList) {
+      const entry = entries[clip.id];
+      if (entry?.reason) rows.push([clip.id, "", "", entry.reason].join(","));
+      for (const [start, end] of entry?.spans || [])
+        rows.push([clip.id, rounded(start), rounded(end), "english_child_speech"].join(","));
+    }
+    const url = URL.createObjectURL(new Blob([rows.join("\r\n") + "\r\n"], {type: "text/csv"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = $("mode").value + "_review.csv";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  selectMode();
+</script>

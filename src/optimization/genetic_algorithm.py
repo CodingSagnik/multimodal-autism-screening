@@ -69,6 +69,7 @@ class GeneticAlgorithmEngine:
         include_baseline: bool = True,
         continuous_operators: bool = False,
         lhs_trials: int = 1,
+        active_genes: Optional[Sequence[int]] = None,
     ):
         self.dataset = dataset
         self.population_size = population_size
@@ -92,6 +93,9 @@ class GeneticAlgorithmEngine:
         if lhs_trials < 1 or (lhs_trials > 1 and population_size < 2):
             raise ValueError("Maximin LHS requires positive trial count and at least two candidates.")
         self.lhs_trials = lhs_trials
+        self.active_genes = tuple(range(9) if active_genes is None else active_genes)
+        if not self.active_genes or len(set(self.active_genes)) != len(self.active_genes) or not set(self.active_genes) <= set(range(9)):
+            raise ValueError("Active genes must be distinct indices from 0 through 8.")
 
         self.checkpoint_dir = Path(checkpoint_dir)
         self.log_dir = Path(log_dir)
@@ -108,14 +112,20 @@ class GeneticAlgorithmEngine:
         Initializes the population via Latin Hypercube Sampling.
         Injects a default baseline chromosome (weights=1.0, default lr/wd) as individual 0.
         """
-        designs = (latin_hypercube_sampling(self.population_size, 9, self.rng) for _ in range(self.lhs_trials))
+        designs = (
+            latin_hypercube_sampling(self.population_size, len(self.active_genes), self.rng)
+            for _ in range(self.lhs_trials)
+        )
 
         def minimum_squared_distance(design):
             rows, cols = np.triu_indices(len(design), k=1)
             return float(np.square(design[rows] - design[cols]).sum(axis=1).min())
 
         samples = next(designs) if self.lhs_trials == 1 else max(designs, key=minimum_squared_distance)
-        pop = [self._decode_genes(genes) for genes in samples]
+        baseline = GAChromosome().to_gene_vector()
+        population = np.tile(baseline, (self.population_size, 1))
+        population[:, self.active_genes] = samples
+        pop = [self._decode_genes(genes) for genes in population]
         if self.include_baseline:
             pop[0] = GAChromosome()
 
@@ -219,7 +229,7 @@ class GeneticAlgorithmEngine:
         and uniform reset for discrete genes.
         """
         g = chromosome.to_gene_vector()
-        for i in range(len(g)):
+        for i in self.active_genes:
             if self.rng.uniform() <= self.mutation_prob:
                 if i >= 7 and not self.continuous_operators:
                     g[i] = self.rng.uniform(0.0, 1.0)

@@ -93,7 +93,7 @@ class PaperProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "disagrees"):
                 read_cohort(cohort, labels)
 
-    def test_smoke_writes_all_model_predictions_from_fresh_fits(self):
+    def test_smoke_writes_all_model_predictions_and_matched_searches(self):
         torch.set_num_threads(1)
         data = SmokeDataset()
         experiment = Experiment(epochs=1, outer_folds=2, inner_folds=2, population=4, generations=1, device="cpu")
@@ -102,8 +102,17 @@ class PaperProtocolTests(unittest.TestCase):
             fit_experiment(data, output, experiment, test_run=True)
             with (output / "predictions.csv").open(newline="", encoding="utf-8") as source:
                 rows = list(csv.DictReader(source))
-            self.assertEqual(len(rows), len(data) * 6)
+            self.assertEqual(len(rows), len(data) * 9)
             self.assertEqual(len({(r["clip_id"], r["model"]) for r in rows}), len(rows))
+            searches = json.loads((output / "fold_01" / "search_trials.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(searches), {"ga_weights", "ga_hyperparameters", "ga", "random_joint"})
+            self.assertTrue(all(len(trials) == 6 for trials in searches.values()))
+            for trial in searches["ga_weights"]:
+                self.assertAlmostEqual(trial["learning_rate"], 0.001)
+                self.assertEqual((trial["fusion_hidden1"], trial["fusion_hidden2"]), (128, 32))
+            for trial in searches["ga_hyperparameters"]:
+                self.assertEqual([trial[key] for key in ("w_vision", "w_audio", "w_text")], [1, 1, 1])
+            self.assertTrue((output / "paired_comparisons.json").is_file())
             self.assertTrue((output / "fold_01" / "ga.pt").is_file())
             self.assertTrue((output / "calibration.json").is_file())
             run = json.loads((output / "run.json").read_text(encoding="utf-8"))

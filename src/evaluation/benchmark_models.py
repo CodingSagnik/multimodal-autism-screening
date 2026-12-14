@@ -131,6 +131,7 @@ class ModelBenchmarkEvaluator:
         figures_dir: Optional[Union[str, Path]] = None,
         device: str = "auto",
         evaluation_description: Optional[str] = None,
+        behavior_labels: bool = False,
     ):
         self.dataset = dataset
         self.n_folds = n_folds
@@ -138,6 +139,7 @@ class ModelBenchmarkEvaluator:
         self.batch_size = batch_size
         self.random_seed = random_seed
         self.device = device
+        self.behavior_labels = behavior_labels
         self.evaluation_description = evaluation_description or (
             f"{n_folds}-fold stratified cross-validation on {len(dataset)} aligned clips"
         )
@@ -285,8 +287,8 @@ class ModelBenchmarkEvaluator:
             ("mean_macro_f1", "std_macro_f1", "Macro F1"),
             ("mean_roc_auc", "std_roc_auc", "ROC-AUC"),
             ("mean_pr_auc", "std_pr_auc", "PR-AUC"),
-            ("mean_sensitivity", "std_sensitivity", "Sensitivity (ASD)"),
-            ("mean_specificity", "std_specificity", "Specificity (Ctrl)"),
+            ("mean_sensitivity", "std_sensitivity", "Sensitivity" if self.behavior_labels else "Sensitivity (ASD)"),
+            ("mean_specificity", "std_specificity", "Specificity" if self.behavior_labels else "Specificity (Ctrl)"),
         ]
 
         summary_rows = []
@@ -319,6 +321,7 @@ class ModelBenchmarkEvaluator:
         md_path = self.tables_dir / "model_comparison.md"
         headers = list(df.columns)
         md_lines = [
+            "# Empirical benchmark of behavior recognition models\n" if self.behavior_labels else
             "# Empirical Benchmark: Unimodal vs. Multimodal Screening Models\n",
             "| " + " | ".join(headers) + " |",
             "| " + " | ".join([":---" if i == 0 else ":---:" for i in range(len(headers))]) + " |",
@@ -352,6 +355,8 @@ class ModelBenchmarkEvaluator:
             r"\textbf{Architecture Configuration} & \textbf{Bal. Acc $\uparrow$} & \textbf{Macro F1 $\uparrow$} & \textbf{ROC-AUC $\uparrow$} & \textbf{PR-AUC $\uparrow$} & \textbf{Sens. (ASD) $\uparrow$} & \textbf{Spec. (Ctrl) $\uparrow$} \\",
             r"\midrule",
         ]
+        if self.behavior_labels:
+            latex_lines[-2] = latex_lines[-2].replace("Sens. (ASD)", "Sensitivity").replace("Spec. (Ctrl)", "Specificity")
 
         for row in rows:
             latex_lines.append(" & ".join(row.values()).replace(" ± ", r" $\pm$ ") + r" \\")
@@ -368,7 +373,11 @@ class ModelBenchmarkEvaluator:
         Plots comparative bar charts showing metric progression from unimodal to GA trimodal.
         """
         names = list(self.results.keys())
-        short_names = ["Vision (V)", "Audio (A)", "Text (T)", "Bimodal (V+A)", "Trimodal (Eq)", "GA-Trimodal*"]
+        if self.behavior_labels:
+            short_names = [name.replace("Unimodal ", "").replace("Trimodal Late Fusion ", "")
+                           .replace("Bimodal Late Fusion ", "").replace(" (", "\n(") for name in names]
+        else:
+            short_names = ["Vision (V)", "Audio (A)", "Text (T)", "Bimodal (V+A)", "Trimodal (Eq)", "GA-Trimodal*"]
 
         bal_accs = [self.results[n].get("mean_balanced_accuracy", 0.0) for n in names]
         bal_stds = [self.results[n].get("std_balanced_accuracy", 0.0) for n in names]
@@ -383,11 +392,12 @@ class ModelBenchmarkEvaluator:
         rects2 = ax.bar(x + width/2, roc_aucs, width, label="ROC-AUC", color="#d95f02", alpha=0.9, edgecolor="black", linewidth=0.8)
 
         ax.set_ylabel("Score", fontsize=12, fontweight="bold")
-        ax.set_title("Screening Performance: Unimodal vs. Multimodal Architectures", fontsize=13, fontweight="bold")
+        title = "Behavior recognition across model configurations" if self.behavior_labels else "Screening Performance: Unimodal vs. Multimodal Architectures"
+        ax.set_title(title, fontsize=13, fontweight="bold")
         ax.set_xticks(x)
         ax.set_xticklabels(short_names, fontsize=10, fontweight="bold")
         ax.legend(loc="lower right", fontsize=11)
-        ax.set_ylim(0.4, 1.05)
+        ax.set_ylim(0.0 if self.behavior_labels else 0.4, 1.05)
         ax.grid(axis="y", linestyle="--", alpha=0.6)
 
         for rect in rects1:

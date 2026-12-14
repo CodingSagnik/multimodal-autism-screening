@@ -1,38 +1,26 @@
-# Multimodal Early Autism Screening
+# Multimodal Recognition of Annotated Autism-Related Behaviors
 
-**Distinguishing Pandemic-Induced Environmental Delays via Evolutionary Late Fusion and Explainable Artificial Intelligence**
+This project compares facial landmarks, acoustic MFCCs, and reviewed child-speech embeddings for recognizing annotated autism-related behaviors in AV-ASD clips. The revised benchmark predicts clip-level behavior annotations. Background clips carry no target annotation. The benchmark groups clips by source recording at both levels of nested cross-validation and compares fixed baselines with budget-matched genetic and random searches.
 
-Sagnik Ray, Ishita Manna, Indrani Hazra, Snehal Tripathy, A. Rajya Lakshmi, and Beebi Naseeba. Manuscript submitted to IEEE Access.
+## Current manuscript and benchmark
 
-This research project uses facial landmarks, acoustic MFCCs, and speech embeddings to predict annotated behavior in AV-ASD clips. The model combines the three streams through late fusion. A genetic algorithm tunes modality weights, optimizer settings, dropout, and classifier widths. KernelSHAP and LIME explain the model's predictions. The environmental attribution grouping and its 0.35 cutoff are exploratory.
-
-## Results and provenance
-
-The [submitted benchmark](paper/submitted_benchmark.csv) transcribes Table 3 and is the primary results reference. The manuscript reports **80.55%** balanced accuracy for GA-optimized trimodal fusion, **72.6%** for equal-weight trimodal fusion, and **84.0%** for the audio-only model.
-
-The [results provenance](paper/RESULTS_PROVENANCE.md) links the **80.55%** value to its saved evaluation summary, GA log, final population, and model checksum. The saved population has **10 candidates**. The manuscript describes **20**. The **84.11%** value in the [historical benchmark](paper/tables/model_comparison.md) comes from a separate recorded evaluation. The submission PDF and draft sources are kept locally.
-
-[`paper/REPRODUCIBILITY.md`](paper/REPRODUCIBILITY.md) documents the runnable protocol reconstruction, the inputs required, and how to trace newly generated results. The 171 local clip IDs and binary labels are in [`paper/av_asd_cohort.csv`](paper/av_asd_cohort.csv). The labels indicate whether behaviors were annotated in each clip. The standalone questionnaire and EEG material play no role in this experiment.
+- **Working manuscript** — `paper/Final_Journal.tex`, `paper/Final_Journal_Revision_Draft.pdf`, and `paper/figures/`.
+- **Local reviewer materials** — `paper/REVIEWER_RESPONSE_DRAFT.md` and `runs/kaggle/AVASD_IEEE_Review_Supplement.zip`. The ZIP includes the exact landmark indices, training records, and coded folds and predictions. Access to clip-level outputs follows the institutional determination and applicable data-use terms.
+- **Coded cohort table** — 171 clip aliases, their source-recording aliases, and the binary behavior annotations. These aliases match the reviewer supplement. Media acquisition and feature extraction use a separate local manifest with the source identifiers. [Coded cohort CSV](paper/av_asd_cohort_coded.csv)
+- **Completed run** — `runs/kaggle/final-results/benchmark/` and `runs/kaggle/final-explanations/`. The evaluation guide records the run, input requirements, speech review, and Overleaf steps. [Revised evaluation](paper/REVISED_EVALUATION.md)
+- **Original submission and interim results** — the local sibling folder `early_autism_screening_archive_2026-12-14` preserves original paths and includes a checksum manifest. `paper/submitted_benchmark.csv` remains an input for the historical comparison export.
 
 ## Quick start
 
-Use CPython 3.11 for the reconstruction environment. Create and activate a virtual environment, then install from the repository root.
+Use CPython 3.11 for a local reproduction environment. Create and activate a virtual environment, then install from the repository root.
 
 ```powershell
 python -m pip install -r requirements-paper.txt
 python -m pip install --no-deps -e .
-python -m src.evaluation.paper_protocol --smoke-test --output runs/smoke
 python -m unittest discover -s tests -p test_paper_protocol.py
+python -m src.evaluation.paper_protocol --smoke-test --output runs/revision-smoke
 ```
 
-The smoke test trains and evaluates all six model configurations on synthetic data, including a two-fold nested GA exercise. Use a fresh output path for each run. Each `run.json` records its run ID and whether the inputs were synthetic. The full AV-ASD reconstruction additionally requires the original or newly reviewed child-speech intervals, the landmark index list, raw media, and fixed model revisions. See the [reproduction instructions](paper/REPRODUCIBILITY.md).
-
-## Repository layout
-
-- `src/data_processing/paper_features.py` prepares and validates the three inputs.
-- `src/evaluation/paper_protocol.py` runs source-grouped nested validation and exports fold models, predictions, statistics, and plots.
-- `src/evaluation/paper_xai.py` explains out-of-fold predictions from saved checkpoints.
-- `paper/` stores the reference cohort, submitted benchmark transcription, and historical publication assets.
-- `data/` and `models/` are local storage for source material, intermediate features, and legacy weights. See the [original AV-ASD dataset](https://github.com/ShijianDeng/AV-ASD) for acquisition and usage information.
+The smoke test uses synthetic data to exercise all nine model variants. Use a fresh output directory for each new run. The full benchmark uses locally acquired recordings, reviewed child-speech intervals, and pinned feature-extraction models. [Evaluation commands](paper/REVISED_EVALUATION.md#commands) · [AV-ASD acquisition instructions](https://github.com/ShijianDeng/AV-ASD)
 
 See [`CITATION.cff`](CITATION.cff) for repository citation details.

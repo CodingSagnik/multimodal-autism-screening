@@ -10,6 +10,7 @@ import random
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
@@ -18,13 +19,14 @@ from scipy.stats import wilcoxon
 from sklearn.model_selection import StratifiedGroupKFold
 from torch.utils.data import Dataset
 
-from src.data_processing.paper_features import ANNOTATIONS, COHORT, PaperFeatureDataset, sha256
+from src.data_processing.paper_features import ANNOTATIONS, COHORT, FEATURE_PROTOCOL, PaperFeatureDataset, sha256
 from src.evaluation.benchmark_models import (
     ModelBenchmarkEvaluator,
     UnimodalAudioAdapter,
     UnimodalTextAdapter,
     UnimodalVisionAdapter,
 )
+from src.evaluation.paper_statistics import paired_statistics, write_paired_statistics
 from src.models.audio_model import AcousticCNNModel
 from src.models.fusion_model import MultimodalAutismClassifier
 from src.models.text_model import ClinicalTextMLP
@@ -36,18 +38,21 @@ from src.training.trainer import AutismScreeningTrainer, compute_metrics
 
 GA_MODEL = "Trimodal Late Fusion (GA-Optimized)"
 EQUAL_MODEL = "Trimodal Late Fusion (Equal Weights)"
+AUDIO_MODEL = "Unimodal Audio (Acoustic CNN)"
+BIMODAL_MODEL = "Bimodal Late Fusion (Vision + Audio)"
+RANDOM_MODEL = "Trimodal Late Fusion (Joint Random Search)"
 SUBMISSION_TABLE = Path(__file__).resolve().parents[2] / "paper" / "submitted_benchmark.csv"
 BASELINES = {
     "Unimodal Vision (3D Landmarks)": "vision",
-    "Unimodal Audio (Acoustic CNN)": "audio",
+    AUDIO_MODEL: "audio",
     "Unimodal Text (Whisper ASR)": "text",
-    "Bimodal Late Fusion (Vision + Audio)": "bimodal",
+    BIMODAL_MODEL: "bimodal",
     EQUAL_MODEL: "trimodal",
 }
-SUBMISSION_CHROMOSOME = {
-    "w_vision": 1.691, "w_audio": 1.453, "w_text": 0.265, "learning_rate": 4.92e-4,
-    "weight_decay": 2.03e-4, "dropout1": 0.475, "dropout2": 0.355,
-    "fusion_hidden1": 256, "fusion_hidden2": 64,
+GA_SEARCHES = {
+    "ga_weights": ("Trimodal Late Fusion (GA Weights Only)", tuple(range(3))),
+    "ga_hyperparameters": ("Trimodal Late Fusion (GA Hyperparameters Only)", tuple(range(3, 9))),
+    "ga": (GA_MODEL, tuple(range(9))),
 }
 
 
@@ -64,7 +69,9 @@ class Experiment:
 
 
 def write_json(path: Path, value) -> None:
-    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def set_seed(seed: int) -> None:
@@ -121,12 +128,12 @@ def build_model(kind: str, chromosome: GAChromosome):
     if kind == "vision":
         return UnimodalVisionAdapter(VisionLandmarkModel(dropout=0.0, project_embedding=False))
     if kind == "text":
-        return UnimodalTextAdapter(ClinicalTextMLP(normalize_hidden_layers=False))
+        return UnimodalTextAdapter(ClinicalTextMLP(normalize_hidden_layers=False, mask_empty_input=True))
     audio = AcousticCNNModel(normalization_groups=8, pool_third_stage=True, linear_projection=True)
     if kind == "audio":
         return UnimodalAudioAdapter(audio)
     vision = VisionLandmarkModel(dropout=0.0, project_embedding=False)
-    text = ClinicalTextMLP(normalize_hidden_layers=False) if kind == "trimodal" else None
+    text = ClinicalTextMLP(normalize_hidden_layers=False, mask_empty_input=True) if kind == "trimodal" else None
     return MultimodalAutismClassifier(
         vision_model=vision, audio_model=audio, text_model=text, use_text=kind == "trimodal",
         fusion_hidden1=chromosome.fusion_hidden1,
@@ -199,21 +206,94 @@ def compare_to_submission(summaries, output: Path) -> None:
                     writer.writerow([model, metric, submitted, observed, observed - submitted])
 
 
-def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=False, fit_release=False):
-    if min(experiment.epochs, experiment.batch_size, experiment.generations) < 1 or experiment.population < 2:
-        raise ValueError("Use positive training settings and a population of at least two.")
+def search_configurations(dataset, inner_folds, experiment, fold, output, *, joint_only=False):
+    inner_datasets = [FoldDataset(dataset, train) for train, _ in inner_folds]
+    trials = {}
+    elapsed = {}
+    winners = []
+    budget = experiment.population + experiment.generations * (experiment.population - 2)
+    seed = experiment.seed + fold
+
+    def score(chromosome, slug):
+        records = trials[slug]
+        progress = output / slug / "scored_candidates"
+        progress.mkdir(parents=True, exist_ok=True)
+        checkpoint = progress / f"{len(records):04d}.json"
+        proposal = chromosome.to_gene_vector().tolist()
+        if checkpoint.exists():
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            if saved["proposal"] != proposal:
+                raise RuntimeError(f"Search replay has a different proposal at {checkpoint}.")
+            chromosome.fitness = saved["record"]["fitness"]
+            chromosome.metadata["inner_balanced_accuracy"] = saved["record"]["metadata"]["inner_balanced_accuracy"]
+            records.append(saved["record"])
+            elapsed[slug] += saved["wall_time_seconds"]
+            return chromosome.fitness
+        started = perf_counter()
+        scores = []
+        for index, ((train, validation), inner_data) in enumerate(zip(inner_folds, inner_datasets)):
+            model, trainer, _ = fit(inner_data, train, "trimodal", chromosome, experiment,
+                                    experiment.seed + fold * 10 + index)
+            targets, probabilities = trainer.predict(model, validation)
+            scores.append(compute_metrics(targets, probabilities)["balanced_accuracy"])
+        chromosome.metadata["inner_balanced_accuracy"] = scores
+        chromosome.fitness = float(np.mean(scores))
+        record = chromosome.to_dict()
+        duration = perf_counter() - started
+        write_json(checkpoint, {"proposal": proposal, "record": record, "wall_time_seconds": duration})
+        records.append(record)
+        elapsed[slug] += duration
+        return chromosome.fitness
+
+    searches = {"ga": GA_SEARCHES["ga"]} if joint_only else GA_SEARCHES
+    for slug, (name, genes) in searches.items():
+        trials[slug] = []
+        elapsed[slug] = 0.0
+        engine = GeneticAlgorithmEngine(
+            dataset=dataset, population_size=experiment.population,
+            n_generations=experiment.generations, mutation_prob=1 / len(genes),
+            checkpoint_dir=output / slug, log_dir=output / slug,
+            random_seed=seed, include_baseline=False, continuous_operators=True,
+            lhs_trials=8, active_genes=genes, verbose=False,
+            fitness_function=lambda chromosome, slug=slug: score(chromosome, slug),
+        )
+        winners.append((name, "trimodal", slug, engine.evolve()))
+    if not joint_only:
+        rng = np.random.default_rng(seed)
+        trials["random_joint"] = []
+        elapsed["random_joint"] = 0.0
+        candidates = [GAChromosome.from_gene_vector(genes, continuous_widths=True)
+                      for genes in rng.random((budget, 9))]
+        for candidate in candidates:
+            score(candidate, "random_joint")
+        winners.append((RANDOM_MODEL, "trimodal", "random_joint", max(candidates, key=lambda c: c.fitness)))
+    if any(len(records) != budget for records in trials.values()):
+        raise RuntimeError("Search evaluation counts differ from the fixed candidate budget.")
+    write_json(output / "search_trials.json", trials)
+    write_json(output / "search_summary.json", {
+        slug: {"candidates_scored": len(records), "inner_model_fits": len(records) * len(inner_folds),
+               "candidate_scoring_wall_time_seconds": elapsed[slug]}
+        for slug, records in trials.items()
+    })
+    return winners
+
+
+def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=False, fit_release=False,
+                   resume=False, baselines_only=False):
+    if min(experiment.epochs, experiment.batch_size, experiment.generations) < 1 or experiment.population < 3:
+        raise ValueError("Use positive training settings and a population of at least three.")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(True)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    output.mkdir(parents=True, exist_ok=False)
     labels = np.array([dataset.labels_map[clip] for clip in dataset.active_ids])
     groups = np.array(dataset.groups)
     folds = grouped_splits(np.arange(len(dataset)), labels, groups, experiment.outer_folds, experiment.seed)
     metadata = {
         "run_id": str(uuid4()),
-        "result_kind": "synthetic_smoke_test" if test_run else "avasd_protocol_reconstruction",
+        "result_kind": "synthetic_smoke_test" if test_run else "avasd_behavior_resubmission",
         "experiment": asdict(experiment), "test_run": test_run, "status": "running",
+        "fit_release_model": fit_release, "torch_threads": torch.get_num_threads(),
         "data_provenance": getattr(dataset, "provenance", None),
         "platform": platform.platform(), "python": platform.python_version(),
         "source_sha256": {
@@ -224,6 +304,12 @@ def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=Fa
             ("cuda" if torch.cuda.is_available() else "cpu") if experiment.device == "auto" else experiment.device
         )),
         "cuda": torch.version.cuda,
+        "hardware": {"cpu": os.getenv("PROCESSOR_IDENTIFIER") or platform.processor(),
+                     "gpu": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]},
+        "missing_text_by_label": {
+            str(label): sum(not bool(dataset[i]["text"].any()) for i in np.flatnonzero(labels == label))
+            for label in (0, 1)
+        },
         "missing_face_detections_by_label": {
             str(label): sum(not bool(dataset[i]["video_mask"].any()) for i in np.flatnonzero(labels == label))
             for label in (0, 1)
@@ -234,70 +320,95 @@ def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=Fa
             if distribution.metadata["Name"]
         )),
         "optimization": {
-            "crossover_probability": 0.9, "mutation_probability": 1 / 9, "eta_c": 20, "eta_m": 20,
+            "crossover_probability": 0.9, "mutation_probability": "1 / number of active genes", "eta_c": 20, "eta_m": 20,
             "tournament_size": 3, "elitism_count": 2, "fitness": "inner mean balanced accuracy",
             "width_genes": "continuous with round-to-nearest decoding for model construction",
             "lhs_maximin_designs": 8,
             "early_stopping": False, "optimizer": "AdamW", "cosine_min_lr": 1e-6,
-            "positive_loss_weight": "n_negative / n_positive",
+            "positive_loss_weight": "n_negative / n_positive", "classification_threshold": 0.5,
+            "search_candidate_budget": experiment.population + experiment.generations * (experiment.population - 2),
+            "duplicate_candidates": "each scored draw counts and is refitted; carried elites are reused",
+            "random_search": "uniform in normalized gene space with identical decoding and inner fit seeds",
         },
     }
-    write_json(output / "run.json", metadata)
+    run_path = output / "run.json"
+    if resume:
+        saved_run = json.loads(run_path.read_text(encoding="utf-8"))
+        if any(saved_run.get(key) != value for key, value in metadata.items() if key not in ("run_id", "status")):
+            raise ValueError("Resume requires the original settings, input hashes, software, and hardware.")
+        if saved_run["status"] == "complete" or (baselines_only and saved_run["status"] == "baselines_complete"):
+            return
+        metadata["run_id"] = saved_run["run_id"]
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+    write_json(run_path, metadata)
     predictions = []
     model_metrics = defaultdict(list)
     splits = []
     for fold, (train, test) in enumerate(folds, start=1):
         fold_path = output / f"fold_{fold:02d}"
-        fold_path.mkdir()
+        fold_path.mkdir(exist_ok=True)
         inner_folds = grouped_splits(train, labels, groups, experiment.inner_folds, experiment.seed + fold)
-        inner_datasets = [FoldDataset(dataset, subtrain) for subtrain, _ in inner_folds]
+        def counts(indices):
+            return {"clips": len(indices), "groups": len(set(groups[indices])),
+                    "behavior_positive": int(labels[indices].sum()),
+                    "background": int((labels[indices] == 0).sum())}
         splits.append({
             "fold": fold, "train": train, "test": test,
-            "inner": [{"train": a, "validation": b} for a, b in inner_folds],
+            "train_counts": counts(train), "test_counts": counts(test),
+            "inner": [{"train": a, "validation": b, "train_counts": counts(a),
+                       "validation_counts": counts(b)} for a, b in inner_folds],
         })
-        write_json(output / "splits.json", {"ordered_clip_ids": dataset.active_ids, "folds": splits})
+    write_json(output / "splits.json", {"ordered_clip_ids": dataset.active_ids, "folds": splits})
 
-        def fitness(chromosome):
-            scores = []
-            for index, ((subtrain, validation), inner_data) in enumerate(zip(inner_folds, inner_datasets)):
-                model, trainer, _ = fit(
-                    inner_data, subtrain, "trimodal", chromosome, experiment, experiment.seed + fold * 10 + index
-                )
-                targets, probabilities = trainer.predict(model, validation)
-                scores.append(compute_metrics(targets, probabilities)["balanced_accuracy"])
-            chromosome.metadata["inner_balanced_accuracy"] = scores
-            return float(np.mean(scores))
-
-        engine = GeneticAlgorithmEngine(
-            dataset=dataset, population_size=experiment.population,
-            n_generations=experiment.generations, mutation_prob=1 / 9,
-            checkpoint_dir=fold_path / "ga", log_dir=fold_path / "ga",
-            random_seed=experiment.seed + fold, include_baseline=False, continuous_operators=True,
-            lhs_trials=8, fitness_function=fitness,
-        )
-        winner = engine.evolve()
+    def evaluate_fold(split, configurations):
+        fold, train, test = split["fold"], split["train"], split["test"]
+        fold_path = output / f"fold_{fold:02d}"
         fold_data = FoldDataset(dataset, train)
         write_json(fold_path / "audio_normalization.json", fold_data.statistics())
-        configurations = [(name, kind, GAChromosome()) for name, kind in BASELINES.items()]
-        configurations.append((GA_MODEL, "trimodal", winner))
-        for name, kind, chromosome in configurations:
-            slug = "ga" if name == GA_MODEL else kind
-            model, trainer, losses = fit(
-                fold_data, train, kind, chromosome, experiment, experiment.seed + fold
-            )
-            targets, probabilities = trainer.predict(model, test)
+        targets = labels[test].tolist()
+        for name, kind, slug, chromosome in configurations:
+            checkpoint = fold_path / f"{slug}.pt"
+            report_path = fold_path / f"{slug}.json"
+            if resume and report_path.exists():
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                if report["chromosome"] != chromosome.to_dict() or report["checkpoint_sha256"] != sha256(checkpoint):
+                    raise RuntimeError(f"Outer model checkpoint changed at {checkpoint}.")
+                probabilities = report["test_probabilities"]
+                if len(probabilities) != len(targets) or not all(0 <= p <= 1 for p in probabilities):
+                    raise RuntimeError(f"Invalid saved test probabilities at {report_path}.")
+            else:
+                model, trainer, losses = fit(
+                    fold_data, train, kind, chromosome, experiment, experiment.seed + fold
+                )
+                actual_targets, probabilities = trainer.predict(model, test)
+                if list(actual_targets) != targets:
+                    raise RuntimeError("Prediction order differs from the outer test split.")
+                probabilities = [float(probability) for probability in probabilities]
+                temporary = checkpoint.with_suffix(".pt.tmp")
+                torch.save(model.cpu().state_dict(), temporary)
+                temporary.replace(checkpoint)
+                write_json(report_path, {
+                    "model": name, "kind": kind, "chromosome": chromosome.to_dict(),
+                    "train_loss": losses, "test_metrics": compute_metrics(targets, probabilities),
+                    "test_probabilities": probabilities, "checkpoint_sha256": sha256(checkpoint),
+                })
             metrics = compute_metrics(targets, probabilities)
             model_metrics[name].append({"fold": fold, **metrics})
-            checkpoint = fold_path / f"{slug}.pt"
-            torch.save(model.cpu().state_dict(), checkpoint)
-            write_json(fold_path / f"{slug}.json", {
-                "model": name, "kind": kind, "chromosome": chromosome.to_dict(),
-                "train_loss": losses, "test_metrics": metrics, "checkpoint_sha256": sha256(checkpoint),
-            })
             predictions.extend({
                 "model": name, "fold": fold, "clip_id": dataset.active_ids[i], "source_group": str(groups[i]),
                 "label": int(target), "probability": float(probability),
             } for i, target, probability in zip(test, targets, probabilities))
+
+    baselines = [(name, kind, kind, GAChromosome()) for name, kind in BASELINES.items()]
+    for split in splits:
+        evaluate_fold(split, baselines)
+    if not baselines_only:
+        for split in splits:
+            fold = split["fold"]
+            inner_folds = [(inner["train"], inner["validation"]) for inner in split["inner"]]
+            winners = search_configurations(dataset, inner_folds, experiment, fold, output / f"fold_{fold:02d}")
+            evaluate_fold(split, winners)
 
     for name, values in model_metrics.items():
         model_ids = [row["clip_id"] for row in predictions if row["model"] == name]
@@ -308,13 +419,20 @@ def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=Fa
         writer.writeheader()
         writer.writerows(predictions)
     write_json(output / "per_fold_metrics.json", model_metrics)
-    write_json(output / "calibration.json", calibration(predictions, experiment.seed))
+    fixed_pairs, _ = paired_statistics(predictions, BIMODAL_MODEL, [AUDIO_MODEL, EQUAL_MODEL], experiment.seed)
+    write_json(output / "fixed_paired_comparisons.json", fixed_pairs)
+    if not baselines_only:
+        write_paired_statistics(predictions, output, GA_MODEL, [AUDIO_MODEL, EQUAL_MODEL, RANDOM_MODEL], experiment.seed)
+        restricted_models = [name for slug, (name, _) in GA_SEARCHES.items() if slug != "ga"]
+        ablations, _ = paired_statistics(predictions, GA_MODEL, restricted_models, experiment.seed)
+        write_json(output / "search_ablation_comparisons.json", ablations)
     data_description = "synthetic clips" if test_run else "AV-ASD clips"
     evaluator = ModelBenchmarkEvaluator(
         dataset, n_folds=experiment.outer_folds, tables_dir=output / "tables", figures_dir=output / "figures",
         evaluation_description=(
             f"{experiment.outer_folds}-fold source-grouped outer cross-validation on {len(dataset)} {data_description}"
         ),
+        behavior_labels=True,
     )
     for name, rows in model_metrics.items():
         summary = {}
@@ -326,14 +444,8 @@ def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=Fa
     write_json(output / "metrics.json", evaluator.results)
     evaluator.export_results_tables()
     evaluator.plot_comparative_figures()
-    if not test_run:
-        from src.evaluation.generate_results import ResultsCompiler
+    if not test_run and not baselines_only:
         from src.optimization.run_ga import plot_evolution_telemetry
-        compiler = ResultsCompiler(paper_figures_dir=output / "figures", paper_tables_dir=output / "tables")
-        compiler.generate_radar_chart()
-        compiler.generate_grouped_bar_chart()
-        compiler.generate_sensitivity_specificity_tradeoff()
-        compiler.generate_ablation_table()
         compare_to_submission(evaluator.results, output / "comparison_to_submission.csv")
         for fold in splits:
             folder = output / f"fold_{fold['fold']:02d}" / "ga"
@@ -342,16 +454,20 @@ def fit_experiment(dataset, output: Path, experiment: Experiment, *, test_run=Fa
     if fit_release:
         all_indices = list(range(len(dataset)))
         full = FoldDataset(dataset, all_indices)
-        chromosome = GAChromosome.from_dict(SUBMISSION_CHROMOSOME)
+        release = output / "release_search"
+        release.mkdir(exist_ok=True)
+        inner_folds = grouped_splits(all_indices, labels, groups, experiment.inner_folds, experiment.seed + 1000)
+        write_json(release / "splits.json", [{"train": a, "validation": b} for a, b in inner_folds])
+        chromosome = search_configurations(dataset, inner_folds, experiment, 1000, release, joint_only=True)[0][3]
         model, _, losses = fit(full, all_indices, "trimodal", chromosome, experiment, experiment.seed)
         torch.save(model.cpu().state_dict(), output / "all_data_model.pt")
         write_json(output / "all_data_model.json", {
             "chromosome": chromosome.to_dict(), "audio_normalization": full.statistics(),
-            "train_loss": losses, "role": "new full-cohort fit using the published chromosome",
+            "train_loss": losses, "role": "new full-cohort fit following a separate grouped search",
             "checkpoint_sha256": sha256(output / "all_data_model.pt"),
         })
-    metadata["status"] = "complete"
-    write_json(output / "run.json", metadata)
+    metadata["status"] = "baselines_complete" if baselines_only else "complete"
+    write_json(run_path, metadata)
 
 
 class SmokeDataset(Dataset):
@@ -387,22 +503,30 @@ def main():
     parser.add_argument("--epochs", type=int, default=Experiment.epochs)
     parser.add_argument("--batch-size", type=int, default=Experiment.batch_size)
     parser.add_argument("--fit-release-model", action="store_true")
+    parser.add_argument("--baselines-only", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
+    if args.baselines_only and args.fit_release_model:
+        parser.error("Complete the grouped search before fitting a release model.")
     if args.smoke_test:
         if args.features or args.fit_release_model:
             parser.error("--smoke-test uses synthetic data and produces no release model.")
         torch.set_num_threads(1)
         experiment = Experiment(epochs=1, outer_folds=2, inner_folds=2, population=4, generations=1, device="cpu")
-        fit_experiment(SmokeDataset(), args.output, experiment, test_run=True)
+        fit_experiment(SmokeDataset(), args.output, experiment, test_run=True, resume=args.resume,
+                       baselines_only=args.baselines_only)
     else:
         if args.features is None:
             parser.error("--features is required for an AV-ASD run.")
         dataset = PaperFeatureDataset(args.features, args.cohort, args.annotations)
         if len(dataset) != 171 or sum(dataset.labels_map.values()) != 142:
             parser.error("The paper protocol requires 171 clips and 142 positive labels.")
+        if dataset.provenance["protocol"] != FEATURE_PROTOCOL:
+            parser.error("Regenerate features with the revised reviewed-speech protocol before running this evaluation.")
         experiment = Experiment(epochs=args.epochs, batch_size=args.batch_size, device=args.device)
-        fit_experiment(dataset, args.output, experiment, fit_release=args.fit_release_model)
+        fit_experiment(dataset, args.output, experiment, fit_release=args.fit_release_model, resume=args.resume,
+                       baselines_only=args.baselines_only)
 
 
 if __name__ == "__main__":

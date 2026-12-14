@@ -14,13 +14,11 @@ import torch
 from src.data_processing.paper_features import ANNOTATIONS, COHORT, PaperFeatureDataset, sha256
 from src.evaluation.paper_protocol import GA_MODEL, FoldDataset, build_model, set_seed, write_json
 from src.explainability.lime_explainer import MultimodalLIMEExplainer
-from src.explainability.pandemic_context import PandemicContextAnalyzer
 from src.explainability.shap_explainer import MultimodalSHAPExplainer
 from src.optimization.ga_chromosome import GAChromosome
 
 
-CASES = ("1058358794819229_24_27", "02mvgUiO-eU_16_22", "-5OJ2xYXfsc_19_30")
-PUBLISHED_ENVIRONMENTAL_CUTOFF = 0.35
+MODALITY_RANGES = {"vision": slice(0, 128), "audio": slice(128, 256), "text": slice(256, 320)}
 
 
 def read_json(path: Path):
@@ -37,18 +35,34 @@ def choose_background(train, dataset, limit, seed):
     return rng.choice(positive, n_pos, replace=False).tolist() + rng.choice(negative, n_neg, replace=False).tolist()
 
 
-def plot_attribution_ratios(rows, path):
-    positive = [r for r in rows if r["label"] == 1]
-    background = [r for r in rows if r["label"] == 0]
-    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
-    for records, label in ((positive, "Annotated behavior"), (background, "Background")):
-        ax.scatter([r["pandemic_sensitivity"] for r in records], [r["asd_specificity"] for r in records],
-                   label=label, alpha=0.7)
-    ax.axvline(PUBLISHED_ENVIRONMENTAL_CUTOFF, color="gray", linestyle="--", label="Published exploratory cutoff")
-    ax.axhline(0.30, color="gray", linestyle=":")
-    ax.set(xlabel="Environmental-group share of |SHAP|", ylabel="ASD-group share of |SHAP|",
-           xlim=(0, 1), ylim=(0, 1))
-    ax.legend()
+def choose_cases(predictions):
+    cases = {}
+    for label in (0, 1):
+        correct = [clip for clip, (_, y, p) in predictions.items() if y == label == int(p >= 0.5)]
+        if correct:
+            clip = min(correct, key=lambda clip: (abs(predictions[clip][2] - label), clip))
+            cases[clip] = ("Background example", "Annotated behavior example")[label]
+    errors = [clip for clip, (_, y, p) in predictions.items() if y != int(p >= 0.5)]
+    if errors:
+        clip = min(errors, key=lambda clip: (-abs(predictions[clip][2] - predictions[clip][1]), clip))
+        cases[clip] = "Misclassified example"
+    return cases
+
+
+def plot_temporal_attention(model, sample, device, path):
+    video = sample["video"].unsqueeze(0).to(device)
+    mask = sample["video_mask"].unsqueeze(0).to(device)
+    with torch.no_grad():
+        _, weights = model.vision_model(video, return_features=True, return_attention_weights=True, mask=mask)
+    times = np.arange(video.shape[1]) / 5
+    valid = mask.flatten().cpu().numpy()
+    attention = weights.flatten().cpu().numpy()
+    fig, ax = plt.subplots(figsize=(6, 3.2), layout="constrained")
+    ax.bar(times[valid], attention[valid], width=0.16, label="Valid detection")
+    if (~valid).any():
+        ax.scatter(times[~valid], np.zeros((~valid).sum()), color="0.45", marker="x", label="Missing or padded")
+    ax.set(xlabel="Time (s)", ylabel="Temporal pooling weight")
+    ax.legend(loc="best")
     fig.savefig(path, dpi=180)
     plt.close(fig)
 
@@ -56,8 +70,8 @@ def plot_attribution_ratios(rows, path):
 def explain(dataset, run, output, samples, background_size, device):
     metadata = read_json(run / "run.json")
     split = read_json(run / "splits.json")
-    if metadata["status"] != "complete" or metadata["test_run"]:
-        raise ValueError("Select a completed AV-ASD run.")
+    if metadata["status"] != "complete" or metadata["result_kind"] != "avasd_behavior_resubmission":
+        raise ValueError("Select a completed revised AV-ASD run.")
     if split["ordered_clip_ids"] != dataset.active_ids or metadata["data_provenance"] != dataset.provenance:
         raise ValueError("The requested features do not match the training run.")
     with (run / "predictions.csv").open(newline="", encoding="utf-8") as file:
@@ -67,6 +81,7 @@ def explain(dataset, run, output, samples, background_size, device):
         }
     if set(predictions) != set(dataset.active_ids):
         raise ValueError("The GA model must have an out-of-fold prediction for every clip.")
+    cases = choose_cases(predictions)
     if samples < 1 or background_size < 2:
         raise ValueError("Use a positive SHAP budget and at least two background samples.")
     output.mkdir(parents=True, exist_ok=False)
@@ -104,33 +119,36 @@ def explain(dataset, run, output, samples, background_size, device):
         if not np.allclose(observed, results["predictions"], atol=1e-5, rtol=1e-5):
             raise ValueError(f"Replayed probabilities do not match for fold {fold_number}.")
         shap_arrays.append(results["shap_values"])
-        analyzer = PandemicContextAnalyzer(model, fold_data, device=device)
-        scores = analyzer.compute_pandemic_sensitivity_scores(results)
-        for row in scores["per_sample_breakdown"]:
-            row["fold"] = fold_number
-            row["video_has_detection"] = bool(fold_data[row["sample_idx"]]["video_mask"].any())
-            row["exceeds_exploratory_cutoff"] = (
-                row["prediction"] >= 0.5 and row["pandemic_sensitivity"] >= PUBLISHED_ENVIRONMENTAL_CUTOFF
-            )
-            attribution_rows.append(row)
+        for j, clip in enumerate(results["sample_ids"]):
+            i = results["explained_indices"][j]
+            probability = float(results["predictions"][j])
+            attribution_rows.append({
+                "sample_id": clip, "sample_idx": i, "fold": fold_number,
+                "label": int(results["labels"][j]), "probability": probability,
+                "absolute_modality_attribution": {name: float(group[j]) for name, group in results["modality_shap"].items()},
+                "shap_additivity_residual": probability - results["base_value"] - float(results["shap_values"][j].sum()),
+                "video_has_detection": bool(fold_data[i]["video_mask"].any()),
+                "text_available": bool(fold_data[i]["text"].any()),
+            })
         fold_records.append({
             "fold": fold_number, "background_clip_ids": [dataset.active_ids[i] for i in background],
             "checkpoint_sha256": sha256(weights), "base_value": results["base_value"],
         })
         explainer.plot_shap_summary(results, output / f"top_latent_features_fold_{fold_number:02d}.png")
-        cases = [i for i in test if dataset.active_ids[i] in CASES]
-        if cases:
+        fold_cases = [i for i in test if dataset.active_ids[i] in cases]
+        if fold_cases:
             lime = MultimodalLIMEExplainer(model, fold_data, **kwargs, class_names=["Background", "Annotated behavior"])
-            for i in cases:
-                case_number = CASES.index(dataset.active_ids[i]) + 1
-                prefix = output / f"case_{case_number}"
+            for i in fold_cases:
+                name = cases[dataset.active_ids[i]]
+                prefix = output / name.lower().replace(" ", "_")
                 explanation = lime.explain_sample(i, num_features=10)
-                local_explanations[case_number] = explanation
+                explanation["sample_id"] = name
+                local_explanations[name] = explanation
                 lime.plot_sample_explanation(explanation, prefix.with_name(prefix.name + "_lime.png"))
                 record = next(row for row in attribution_rows if row["sample_idx"] == i)
                 case_records.append({
-                    **record, "case": case_number, "lime_rules": explanation["feature_weights"],
-                    "follow_up": "hypothetical illustration in the submitted article" if case_number == 2 else None,
+                    **record, "example": name, "lime_rules": explanation["feature_weights"],
+                    "lime_surrogate_r2": float(explanation["lime_explanation_obj"].score),
                 })
                 raw_audio = dataset[i]["audio"].numpy()
                 fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
@@ -139,27 +157,28 @@ def explain(dataset, run, output, samples, background_size, device):
                 fig.colorbar(chart, label="MFCC value")
                 fig.savefig(prefix.with_name(prefix.name + "_mfcc.png"), dpi=180)
                 plt.close(fig)
-                if record["video_has_detection"]:
-                    analyzer.plot_video_frame_heatmap(i, prefix.with_name(prefix.name + "_attention.png"))
+                plot_temporal_attention(model, fold_data[i], explainer.device,
+                                        prefix.with_name(prefix.name + "_attention.png"))
     if len(attribution_rows) != len(dataset) or {r["sample_id"] for r in attribution_rows} != set(dataset.active_ids):
         raise RuntimeError("The explanations must cover every clip once.")
     values = np.vstack(shap_arrays)
     np.savez_compressed(output / "shap_values.npz", values=values,
                         clip_ids=[row["sample_id"] for row in attribution_rows])
     importance = {name: float(np.abs(values[:, region]).sum(axis=1).mean())
-                  for name, region in (("vision", slice(0, 128)), ("audio", slice(128, 256)), ("text", slice(256, 320)))}
-    explainer.plot_modality_importance({"mean_abs_modality": importance}, output / "modality_importance.png")
-    if {1, 3} <= local_explanations.keys():
+                  for name, region in MODALITY_RANGES.items()}
+    explainer.plot_modality_importance({"mean_abs_modality": importance,
+                                       "modality_labels": ["Vision", "Audio", "Speech text"]},
+                                      output / "modality_importance.png")
+    correct_examples = ("Annotated behavior example", "Background example")
+    if set(correct_examples) <= local_explanations.keys():
         MultimodalLIMEExplainer.plot_comparison(
-            (local_explanations[1], local_explanations[3]), output / "lime_contrastive_cases.png"
+            [local_explanations[name] for name in correct_examples], output / "lime_contrastive_cases.png"
         )
-    plot_attribution_ratios(attribution_rows, output / "exploratory_attribution_ratios.png")
     write_json(output / "explanations.json", {
         "source_run_id": metadata.get("run_id"),
         "shap_budget": samples, "folds": fold_records, "mean_absolute_modality_attribution": importance,
-        "latent_groups": PandemicContextAnalyzer.FEATURE_TAXONOMY,
-        "environmental_cutoff": PUBLISHED_ENVIRONMENTAL_CUTOFF,
-        "cutoff_basis": "Fixed value from the article. No independent exposure labels were supplied.",
+        "modality_latent_ranges": {name: [region.start, region.stop] for name, region in MODALITY_RANGES.items()},
+        "example_selection": "closest-to-correct probability in each correctly classified class and highest-confidence error, when available",
         "cases": case_records, "clips": attribution_rows,
     })
 
